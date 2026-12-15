@@ -1,0 +1,52 @@
+[data-al-root] .al-image { display: block; width: 100%; height: auto; max-width: 100%; object-fit: contain; }
+[data-al-root] .al-preview-missing {
+  display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--al-muted);
+  padding: 18px; min-height: 110px; overflow-wrap: anywhere;
+}
+[data-al-root] .al-document {
+  display: flex; flex-direction: column; text-align: start; background: var(--al-surface);
+  width: 100%; min-width: 0; min-height: 125px; color: var(--al-ink);
+}
+[data-al-root] .al-document-title {
+  display: flex; align-items: center; gap: 7px; padding: 11px 14px;
+  border-bottom: 1px solid var(--al-line); font-weight: 500; font-size: 13px;
+}
+[data-al-root] .al-document-title span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+[data-al-root] .al-document-body { padding: 12px; min-height: 0; overflow-wrap: anywhere; overflow-x: auto; }
+[data-al-root] .al-document[data-format="markdown"] .al-document-body { padding: 6% 8%; }
+[data-al-root] .al-metrics {
+  container-type: inline-size; display: flex; align-items: stretch; justify-content: center; text-align: start;
+  gap: 2%; width: 100%; padding: 2%; background: var(--al-canvas); min-height: 160px;
+}
+[data-al-root] .al-metric-hero {
+  display: flex; flex-direction: column; gap: 10px; padding: clamp(12px,3cqi,30px);
+  flex: 1 1 33%; min-height: clamp(156px,28cqi,330px); min-width: 0; border-radius: clamp(12px,3cqi,24px);
+  background: var(--al-hero-blue); box-shadow: 0 9px 20px #376AE51F;
+  color: #FFF; overflow-wrap: anywhere;
+}
+[data-al-root] .al-metric-hero[data-tone="warning"] { background: var(--al-hero-pace); }
+[data-al-root] .al-metric-hero[data-tone="critical"] { background: var(--al-hero-blocked); }
+[data-al-root] .al-metric-hero > span { color: var(--al-body); font-weight: 500; font-size: clamp(12px,2cqi,17px); }
+[data-al-root] .al-metric-hero strong { margin-top: auto; font-size: clamp(18px,3.8cqi,38px); font-weight: 600; line-height: 1.15; text-wrap: pretty; }
+[data-al-root] .al-metric-hero svg { max-width: 100%; }
+[data-al-root] .al-metric-hero small { font-size: clamp(12px,1.75cqi,16px); }
+[data-al-root] .al-metrics-list {
+  display: flex; flex-direction: column; gap: 7px; flex: 1 1 67%; min-width: 0;
+  padding: 2%; border-radius: clamp(12px,3cqi,24px); background: var(--al-tile);
+}
+[data-al-root] .al-metric-item {
+  display: flex; align-items: center; gap: 8px; flex: 1; padding: 9px 12px; background: var(--al-surface);
+  border-radius: 12px; box-shadow: var(--al-low); font-size: clamp(12px,1.9cqi,16px); overflow-wrap: anywhere;
+}
+[data-al-root] .al-metric-item i { display: grid; place-content: center; width: 16px; height: 16px; background: var(--al-pin); color: white; font-style: normal; border-radius: 50%; flex: none; }
+[data-al-root] .al-metric-item[data-tone="warning"] i { background: var(--al-expired-fg); }
+[data-al-root] .al-metric-item[data-tone="critical"] i { background: var(--al-waiting); }
+[data-al-root] .al-metric-item i:empty { height: 6px; width: 6px; }
+[data-al-root] .al-metric-item strong { margin-left: auto; font-weight: 500; color: var(--al-body); }
+[data-al-root] .al-metric-item small { display: block; color: var(--al-muted); }
+@container (max-width: 340px) {
+  [data-al-root] .al-metrics-list { flex-basis: 53%; padding: 1%; }
+  [data-al-root] .al-metric-item { padding: 6px; display: block; }
+  [data-al-root] .al-metric-item i { display: none; }
+  [data-al-root] .al-metric-item strong { display: block; }
+}

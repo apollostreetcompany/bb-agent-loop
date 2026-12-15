@@ -1,0 +1,91 @@
+[data-al-root].al-full {
+  position: fixed; inset: 0; z-index: 50; background: var(--al-surface); padding: 0 16px 16px;
+  display: flex; min-height: 0; outline: none;
+}
+[data-al-root] .al-inspect {
+  container: al-inspect / inline-size; display: flex; flex: 1 1 auto; flex-direction: column;
+  min-height: 0; min-width: 0; height: 100%; background: var(--al-surface);
+}
+[data-al-root] .al-inspect[data-full="false"] { border: 1px solid var(--al-line); border-radius: 14px; overflow: hidden; }
+[data-al-root] .al-inspect-bar, [data-al-root] .al-inspect-tools, [data-al-root] .al-devices, [data-al-root] .al-mode,
+[data-al-root] .al-comments-bar, [data-al-root] .al-comment > div, [data-al-root] .al-pin-ref { display: flex; align-items: center; gap: 7px; }
+[data-al-root] .al-inspect-bar { flex: none; flex-wrap: wrap; padding: 10px 12px; min-height: 56px; justify-content: space-between; }
+[data-al-root] .al-inspect[data-full="true"] .al-inspect-bar { min-height: 64px; }
+[data-al-root] .al-art-title { font-size: 13px; font-weight: 500; min-width: 50px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-al-root] .al-inspect-tools { justify-content: flex-end; flex: 1; white-space: nowrap; }
+[data-al-root] .al-devices, [data-al-root] .al-mode, [data-al-root] .al-inspect-tools .al-action {
+  border: 1px solid var(--al-line); box-shadow: var(--al-low); border-radius: 999px;
+  gap: 2px; padding: 3px; background: var(--al-surface);
+}
+[data-al-root] .al-inspect-tools .al-action { padding: 4px 11px; gap: 5px; min-height: 31px; color: var(--al-ink); }
+[data-al-root] .al-inspect .al-icon { width: 14px; height: 14px; }
+[data-al-root] .al-devices .al-tool { width: 26px; min-height: 26px; }
+[data-al-root] .al-inspect-layout { position: relative; isolation: isolate; display: flex; gap: 16px; min-width: 0; min-height: 0; flex: 1; }
+[data-al-root] .al-inspect[data-full="false"] .al-inspect-layout { border-top: 1px solid var(--al-line); padding: 12px; }
+[data-al-root] .al-viewport {
+  position: relative; flex: 1; min-width: 0; min-height: 0; isolation: isolate;
+  background: var(--al-canvas); border-radius: 14px;
+}
+[data-al-root] .al-inspect[data-full="false"] .al-viewport { background: var(--al-surface); }
+[data-al-root] .al-viewport-scroll { position: absolute; inset: 0; border-radius: inherit; overflow: auto; overscroll-behavior: contain; padding: 0 0 68px; }
+[data-al-root] .al-inspect[data-full="true"] .al-viewport-scroll {
+  display: grid; place-items: center; grid-template: minmax(min-content, 1fr) / minmax(0, 1fr);
+  padding: 24px clamp(14px, 3cqi, 44px) 76px;
+}
+[data-al-root] .al-inspect[data-full="true"] .al-plane { box-shadow: var(--al-shadow); }
+[data-al-root] .al-plane { width: 100%; position: relative; margin: auto; border-radius: 12px; background: var(--al-stage); }
+[data-al-root] .al-plane[data-device="Tablet"] { width: min(88%,768px); }
+[data-al-root] .al-plane[data-device="Mobile"] { width: min(74%,390px); }
+[data-al-root] .al-plane-content { overflow: hidden; border-radius: inherit; width: 100%; }
+[data-al-root] .al-plane[data-kind="preview_url"], [data-al-root] .al-plane[data-kind="preview_url"] .al-plane-content { height: 100%; min-height: 250px; }
+[data-al-root] .al-mode {
+  position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 4px;
+  box-shadow: var(--al-pill-shadow); z-index: 2;
+}
+[data-al-root] .al-mode button { display: flex; align-items: center; gap: 6px; border-radius: 999px; padding: 7px 12px; color: var(--al-body); font-size: 13px; font-weight: 500; }
+[data-al-root] .al-mode button[aria-pressed="true"], [data-al-root] .al-inspect-tools .al-action[aria-expanded="true"],
+[data-al-root] .al-inspect-tools .al-action:hover { background: var(--al-current); color: var(--al-ink); }
+[data-al-root] .al-pin-layer { position: absolute; inset: 0; width: 100%; height: 100%; background: color-mix(in srgb, var(--al-pin) 6%, transparent); cursor: crosshair; border-radius: inherit; }
+[data-al-root] .al-marker {
+  position: absolute; display: grid; place-items: center; width: 30px; height: 30px;
+  border-radius: 50% 50% 50% 3px; background: var(--al-pin); color: white; font-size: 13px;
+  font-weight: 600; border: 2px solid white; transform: translate(-8%, -95%); box-shadow: var(--al-pill-shadow);
+}
+[data-al-root] .al-marker[aria-pressed="true"] { outline: 3px solid color-mix(in srgb,var(--al-pin) 36%,transparent); }
+[data-al-root] .al-pin-composer {
+  position: absolute; z-index: 3; width: min(260px, 100% - 16px); padding: 8px; display: grid; gap: 6px;
+  background: var(--al-surface); border: 1px solid var(--al-line); border-radius: 14px; box-shadow: var(--al-shadow);
+}
+[data-al-root] .al-pin-composer textarea, [data-al-root] .al-send-comments textarea { width: 100%; resize: vertical; }
+[data-al-root] .al-pin-composer > div { display: flex; justify-content: flex-end; gap: 4px; }
+[data-al-root] .al-comments {
+  display: flex; flex-direction: column; width: min(320px,100%); min-width: 0; border-radius: 14px;
+  border: 1px solid var(--al-line); background: var(--al-surface); animation: al-slide-in .16s ease-out;
+}
+@keyframes al-slide-in { from { transform: translateX(12px); opacity: 0; } }
+[data-al-root] .al-comments-bar { justify-content: space-between; padding: 11px 13px 11px 16px; }
+[data-al-root] .al-comment-list { flex: 1; min-height: 0; overflow: auto; padding: 8px 12px; }
+[data-al-root] .al-comment { padding: 11px; margin-bottom: 10px; border: 1px solid var(--al-line); border-radius: 12px; }
+[data-al-root] .al-comment[data-focused="true"] { border-color: var(--al-stroke); box-shadow: var(--al-pill-shadow); }
+[data-al-root] .al-comment[data-resolved="true"] p { color: var(--al-muted); text-decoration: line-through; }
+[data-al-root] .al-comment time { color: var(--al-muted); font-size: 12px; margin-left: auto; }
+[data-al-root] .al-comment .al-tool { min-height: 24px; width: 24px; border-radius: 7px; border: 1px solid var(--al-line); }
+[data-al-root] .al-comment p { margin: 7px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+[data-al-root] .al-pin-ref { min-width: 0; overflow-wrap: anywhere; font-size: 13px; text-align: left; }
+[data-al-root] .al-pin-ref span { flex: none; display: grid; place-content: center; background: var(--al-tile); min-width: 23px; height: 23px; border-radius: 50%; }
+[data-al-root] .al-comment-controls { color: var(--al-muted); font-size: 12px; justify-content: flex-end; }
+[data-al-root] .al-comment-controls button:hover { text-decoration: underline; }
+[data-al-root] .al-send-comments { display: grid; gap: 8px; border-top: 1px solid var(--al-line); padding: 12px; }
+[data-al-root] .al-send-comments .al-outline { background: var(--al-surface); font-size: 13px; overflow-wrap: anywhere; padding: 6px 8px; }
+[data-al-root] .al-send-comments .al-return { padding-inline: 3px; }
+@container al-inspect (max-width: 810px) {
+  [data-al-root] .al-inspect-bar { gap: 8px; padding: 9px; }
+  [data-al-root] .al-devices { order: 2; margin-inline: calc(50% - 46px); }
+  [data-al-root] .al-inspect-tools { flex: 0 1 auto; flex-wrap: wrap; }
+  [data-al-root] .al-comments { position: absolute; right: 0; inset-block: 0; box-shadow: var(--al-shadow); z-index: 3; }
+}
+@container al-inspect (max-width: 400px) {
+  [data-al-root] .al-art-title { flex-basis: 55%; }
+  [data-al-root] .al-devices { margin: 0; order: 0; }
+  [data-al-root] .al-inspect-tools { width: 100%; justify-content: center; }
+}

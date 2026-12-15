@@ -1,0 +1,296 @@
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, posix, win32 } from "node:path";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type Database from "better-sqlite3";
+import { z } from "zod";
+import { visualArtifactSchema, visualCardItemSchema, type VisualArtifact } from "./contract";
+
+const MAX_BYTES = 10 * 1024 * 1024;
+const MAX_BASE64 = 4 * Math.ceil(MAX_BYTES / 3);
+const PREVIEW_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; frame-ancestors 'self'";
+const extensions = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/svg+xml": "svg",
+} as const;
+type ImageMime = keyof typeof extensions;
+type Location = { hostId?: string; cwd?: string };
+
+function isPreviewUrl(value: string) {
+  if (/[\u0000-\u0020\u007f\\]/.test(value)) return false;
+  try {
+    if (/^https?:\/\/[^/?#]/i.test(value)) {
+      const url = new URL(value);
+      return Boolean(url.hostname) && !url.username && !url.password;
+    }
+    if (!value.startsWith("/api/v1/plugins/")) return false;
+    const path = value.split(/[?#]/, 1)[0];
+    return !/%(?:2e|2f|5c|25|00)/i.test(path) && new URL(value, "https://local").pathname === path;
+  } catch {
+    return false;
+  }
+}
+
+const [html, image, diff, code, markdown, cards, preview] = visualArtifactSchema.options;
+const urlSchema = preview.shape.url.refine(isPreviewUrl, "Use an HTTP, HTTPS or BB plugin URL.");
+const nonblank = (schema: z.ZodString) => schema.regex(/\S/, "Add visible content.");
+const documentInput = nonblank(html.shape.inlineHtml).optional();
+
+// Inputs can come from the agent tool or the locked RPC contract. IDs and
+// preview URLs for inline content are always derived here, never caller-supplied.
+export const artifactInputSchema = z.discriminatedUnion("kind", [
+  html.omit({ artifactId: true, previewUrl: true }).extend({
+    html: documentInput,
+    inlineHtml: documentInput,
+  }).refine((v) => Boolean(v.html) !== Boolean(v.inlineHtml), "Supply one HTML document."),
+  image.omit({ artifactId: true }).extend({
+    alt: nonblank(image.shape.alt),
+    path: nonblank(z.string().max(4096)).optional(),
+    url: urlSchema.optional(),
+    assetUrl: urlSchema.optional(),
+    dataUri: nonblank(z.string().max(MAX_BASE64 + 128)).optional(),
+  }).refine((v) => [v.path, v.url, v.assetUrl, v.dataUri].filter(Boolean).length === 1,
+    "Supply one image path, URL or base64 data URI."),
+  diff.extend({ diff: nonblank(diff.shape.diff) }),
+  code.extend({ code: nonblank(code.shape.code), language: nonblank(code.shape.language) }),
+  markdown.extend({ markdown: nonblank(markdown.shape.markdown) }),
+  cards.extend({ items: z.array(visualCardItemSchema.extend({
+    label: nonblank(visualCardItemSchema.shape.label), value: nonblank(visualCardItemSchema.shape.value),
+  })).min(1).max(12) }),
+  preview.extend({ url: urlSchema }),
+]);
+
+function hasScriptUrl(text: string) {
+  if (!/[:&]/.test(text)) return false;
+  const decoded = text.replace(/&#(x[\da-f]+|\d+);?/gi, (_, ref: string) => {
+    const n = /^x/i.test(ref) ? Number.parseInt(ref.slice(1), 16) : Number.parseInt(ref, 10);
+    return n < 128 ? String.fromCharCode(n) : " ";
+  }).replace(/&colon;/gi, ":").replace(/&(?:Tab|NewLine);/gi, "");
+  return /javascript:/i.test(decoded.replace(/[\u0000-\u0020]+/g, ""));
+}
+
+// Consume a tag once, including any '>' inside quotes. An unclosed tag
+// cannot be safely repaired by guessing where the browser would end it.
+function stripRedirects(source: string) {
+  const tags = /<(base|meta)(?=[\s/>])/gi;
+  const parts: string[] = [];
+  let from = 0;
+  for (let match; (match = tags.exec(source)); ) {
+    let quote = "";
+    let end = tags.lastIndex;
+    for (; end < source.length; end++) {
+      const c = source[end];
+      if (quote) {
+        if (c === quote) quote = "";
+      } else if (c === '"' || c === "'") quote = c;
+      else if (c === ">") break;
+    }
+    if (end === source.length) throw new Error("Close the HTML tag before sharing this preview.");
+    tags.lastIndex = end + 1;
+    if (match[1].toLowerCase() === "base" || /http-equiv/i.test(source.slice(match.index, end))) {
+      parts.push(source.slice(from, match.index));
+      from = end + 1;
+    }
+  }
+  return parts.length ? parts.join("") + source.slice(from) : source;
+}
+
+// This output is for an opaque-origin sandbox. Inline scripts can drive the
+// mockup there. The independent HTTP preview disables scripts with its CSP.
+function sanitizeHtml(source: string) {
+  const clean = stripRedirects(source)
+    .replace(/=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)/g, (attr) => hasScriptUrl(attr) ? '="#"' : attr)
+    .replace(/javascript\s*:/gi, "#");
+  if (!clean.trim() || /<base(?=[\s/>])|<meta[^<>]*http-equiv/i.test(clean) || hasScriptUrl(clean)) {
+    throw new Error("Provide HTML without base tags, redirects or script URLs.");
+  }
+  return clean;
+}
+
+function checkSvg(bytes: Buffer) {
+  const svg = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const parts: string[] = [];
+  let from = 0;
+  for (let start; (start = svg.indexOf("<!--", from)) !== -1; ) {
+    const end = svg.indexOf("-->", start + 4);
+    if (end < 0) throw new Error("Unclosed SVG comment.");
+    parts.push(svg.slice(from, start));
+    from = end + 3;
+  }
+  const root = (parts.join("") + svg.slice(from)).replace(/^\s*<\?xml\s+[^?]*\?>/i, "").trim();
+  // Check the original bytes for active content. Comment markers in CDATA
+  // must never hide a script or event handler between two text nodes.
+  if (!/^<svg(?=[\s/>])/i.test(root) || !(/<\/svg\s*>$/i.test(root) || /^<svg[^<>]*\/>$/i.test(root))
+    || /<\?|<!DOCTYPE|<!ENTITY/i.test(root)
+    || /<\s*(?:[\w.-]+:)?(?:script|foreignObject)\b/i.test(svg)
+    || /[\s:/]on[\w.-]+\s*=|attributeName\s*=\s*["']on/i.test(svg)
+    || /encoding\s*=\s*["'](?!utf-8["'])/i.test(svg) || hasScriptUrl(svg)) {
+    throw new Error("Use a static SVG without scripts, event handlers or embedded documents.");
+  }
+}
+
+function identifyImage(bytes: Buffer, declared?: string): ImageMime {
+  if (!bytes.length || bytes.length > MAX_BYTES) throw new Error("Supply a nonempty image up to 10 MiB.");
+  let mime: ImageMime;
+  if (bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) mime = "image/png";
+  else if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) mime = "image/jpeg";
+  else if (bytes.toString("latin1", 0, 4) === "RIFF" && bytes.toString("latin1", 8, 12) === "WEBP") mime = "image/webp";
+  else if (/^GIF8[79]a$/.test(bytes.toString("latin1", 0, 6))) mime = "image/gif";
+  else {
+    checkSvg(bytes);
+    mime = "image/svg+xml";
+  }
+  if (declared && declared.split(";", 1)[0].trim().toLowerCase() !== mime) {
+    throw new Error("The image content does not match its MIME type.");
+  }
+  return mime;
+}
+
+function decodeBase64(value: string) {
+  if (value.length > MAX_BASE64) throw new Error("Images are limited to 10 MiB.");
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.toString("base64") !== value) throw new Error("Invalid base64 image.");
+  return bytes;
+}
+
+function remotePath(path: string, cwd?: string) {
+  if (posix.isAbsolute(path) || win32.isAbsolute(path)) return path;
+  if (cwd && posix.isAbsolute(cwd)) return posix.resolve(cwd, path);
+  if (cwd && win32.isAbsolute(cwd)) return win32.resolve(cwd, path);
+  throw new Error("Use an absolute image path on the thread's machine.");
+}
+
+async function readImage(input: { path?: string; dataUri?: string }, location: Location, bb: BbPluginApi) {
+  if (input.dataUri) {
+    const header = /^data:(image\/[\w+.-]+)(?:;charset=utf-8)?;base64,/i.exec(input.dataUri);
+    if (!header || !Object.hasOwn(extensions, header[1].toLowerCase())) {
+      throw new Error("Use a base64 PNG, JPEG, WebP, GIF or SVG data URI.");
+    }
+    const bytes = decodeBase64(input.dataUri.slice(header[0].length));
+    return { bytes, mime: identifyImage(bytes, header[1]) };
+  }
+  if (!location.hostId || !input.path) throw new Error("Resolve the image's machine before loading a path.");
+  const file = await bb.sdk.files.read({ hostId: location.hostId, path: remotePath(input.path, location.cwd) });
+  if (file.sizeBytes > MAX_BYTES) throw new Error("Images are limited to 10 MiB.");
+  const bytes = file.contentEncoding === "base64" ? decodeBase64(file.content) : Buffer.from(file.content, "utf8");
+  return { bytes, mime: identifyImage(bytes, file.mimeType) };
+}
+
+function hash(bytes: Buffer | string) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function address(content: Buffer | string, mime: string) {
+  const sha = hash(content);
+  // The same SVG can also be submitted as an HTML fragment.
+  return { sha, id: `art_${hash(mime + ":" + sha).slice(0, 60)}` };
+}
+
+type AssetRow = { sha256: string; mime_type: ImageMime; size_bytes: number };
+
+export function createArtifacts(bb: BbPluginApi, db: Database.Database) {
+  // db.name points to <dataDir>/plugins/<id>/data.db, or the SDK test host's
+  // isolated database. Never infer a user's BB home from the process environment.
+  const assets = join(dirname(db.name), "assets");
+  const route = `/api/v1/plugins/${bb.pluginId}/http`;
+  const insert = db.prepare(`INSERT INTO artifacts
+    (id, sha256, mime_type, storage_kind, content_text, file_path, size_bytes, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(sha256, mime_type) DO NOTHING`);
+  const getHtml = db.prepare<[string], { content_text: string }>(
+    "SELECT content_text FROM artifacts WHERE id = ? AND mime_type = 'text/html' AND storage_kind = 'inline'");
+  const getAsset = db.prepare<[string], AssetRow>(
+    "SELECT sha256, mime_type, size_bytes FROM artifacts WHERE id = ? AND storage_kind = 'file'");
+  const filename = (sha: string, mime: ImageMime) => join(assets, `${sha}.${extensions[mime]}`);
+
+  async function saveImage(bytes: Buffer, mime: ImageMime) {
+    const { id, sha } = address(bytes, mime);
+    const dest = filename(sha, mime);
+    await mkdir(assets, { recursive: true, mode: 0o700 });
+    if (!(await lstat(assets)).isDirectory()) throw new Error("Invalid asset directory.");
+    const existing = getAsset.get(id);
+    if (!existing || !await loadAsset(existing).catch(() => null)) {
+      // A reader sees a complete file even when two requests upload it together.
+      const tmp = join(assets, `.${randomUUID()}`);
+      try {
+        await writeFile(tmp, bytes, { flag: "wx", mode: 0o600 });
+        await rename(tmp, dest);
+      } catch (error) {
+        await unlink(tmp).catch(() => {});
+        throw error;
+      }
+      insert.run(id, sha, mime, "file", null, dest, bytes.length, Date.now());
+    }
+    return { artifactId: id, assetUrl: `${route}/asset?id=${id}` };
+  }
+
+  async function ingest(input: unknown, location: Location = {}): Promise<VisualArtifact> {
+    const value = artifactInputSchema.parse(input);
+    if (value.kind === "html") {
+      const inlineHtml = sanitizeHtml(value.html ?? value.inlineHtml!);
+      const { id, sha } = address(inlineHtml, "text/html");
+      insert.run(id, sha, "text/html", "inline", inlineHtml, null, Buffer.byteLength(inlineHtml), Date.now());
+      return visualArtifactSchema.parse({
+        ...value, inlineHtml, artifactId: id, previewUrl: `${route}/preview?artifactId=${id}`,
+      });
+    }
+    if (value.kind === "image") {
+      const url = value.url ?? value.assetUrl;
+      if (url) {
+        const prefix = `${route}/asset?id=`;
+        const id = url.startsWith(prefix) ? url.slice(prefix.length) : null;
+        const reference = id && getAsset.get(id) ? { artifactId: id } : {};
+        return visualArtifactSchema.parse({ ...value, ...reference, assetUrl: url });
+      }
+      const { bytes, mime } = await readImage(value, location, bb);
+      return visualArtifactSchema.parse({ ...value, ...await saveImage(bytes, mime) });
+    }
+    return value;
+  }
+
+  async function loadAsset(row: AssetRow) {
+    if (!Object.hasOwn(extensions, row.mime_type) || !/^[a-f0-9]{64}$/.test(row.sha256)
+      || row.size_bytes > MAX_BYTES || !(await lstat(assets)).isDirectory()) return null;
+    // Rebuild the path from the digest, even after a data directory move.
+    const file = await open(filename(row.sha256, row.mime_type),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size !== row.size_bytes) return null;
+      const bytes = await file.readFile();
+      return hash(bytes) === row.sha256 ? bytes : null;
+    } finally {
+      await file.close();
+    }
+  }
+
+  function registerRoutes() {
+    bb.http.route("GET", "/preview", (c) => {
+      const row = getHtml.get(c.req.query("artifactId") ?? "");
+      if (!row) return c.notFound();
+      return new Response(row.content_text, { headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": PREVIEW_CSP,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=3600, immutable",
+      } });
+    }, { auth: "local" });
+    bb.http.route("GET", "/asset", async (c) => {
+      const row = getAsset.get(c.req.query("id") ?? "");
+      if (!row) return c.notFound();
+      const bytes = await loadAsset(row).catch(() => null);
+      if (!bytes) return c.notFound();
+      return new Response(bytes, { headers: {
+        "Content-Type": row.mime_type,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        ...(row.mime_type === "image/svg+xml" ? { "Content-Security-Policy": "default-src 'none'" } : {}),
+      } });
+    }, { auth: "local" });
+  }
+
+  return { ingest, registerRoutes };
+}
