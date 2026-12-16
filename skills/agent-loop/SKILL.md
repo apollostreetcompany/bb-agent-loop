@@ -12,7 +12,8 @@ Use `decision_request` by default whenever the tool is available and the next st
 Present every decision visually so the reviewer can scan and pick without reading a paragraph (one-click picking applies to 2-option Compare cards in Loop and the pop-up; 3-option Compare cards and Inbox require submit).
 
 - Default to 2 options (`A` vs `B`) whenever possible.
-- Attach a `preview` to both Option A and Option B for side-by-side comparison in Compare view (stacking on narrow screens; split Inbox shows the selected option's preview).
+- When the options are alternatives to look at, attach a `preview` to both Option A and Option B for side-by-side comparison in Compare view (stacking on narrow screens; split Inbox shows the selected option's preview).
+- A question about one film, picture or page (GO or NO GO, is it ready) carries it as `visual_artifact` and gives the options no previews. A film or picture on the card stays on the stage when an option's preview is of another kind.
 - Give each option a distinct `id`, a crisp `label`, a short distinct tradeoff `summary`, and `recommended: true` on your pick.
 - Keep `visual_artifact` visual (cards, image, diff, code, or self-contained HTML/SVG) instead of a text dump. Do not repeat the same line across `subject`, `header`, and option summaries.
 - Use 3 to 5 options only when the choice is genuinely irreducible.

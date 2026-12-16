@@ -10,7 +10,7 @@ import { hasAnchorTarget, setPendingAnchor } from "../shared/anchor";
 import { Agent, Tool, decisionCopy, sameCopy, useClock, useKeys } from "../shared/controls";
 import { Icon } from "../ui/icon";
 import { Inspect } from "../visual/inspect";
-import { currentChoice, defaultOption, HistoryBanner, Options, showsVideo, visibleArtifact } from "./options";
+import { currentChoice, defaultOption, HistoryBanner, keepsOwnArtifact, Options, showsVideo, visibleArtifact } from "./options";
 import { consumeRestoredDraft, flushPendingPick } from "./undo-queue";
 import { useDispatch, type Intent } from "./use-dispatch";
 import "./card.css";
@@ -181,7 +181,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
     activeEditor === "ask" || activeEditor === "reject" ? activeEditor : "decide";
   const draft = historical ? "message" : activeEditor || "note";
   const text = drafts[draft];
-  const isCompare = !split && d.variant === "compare" && d.options.length > 1 && d.options.length <= 3 && !showsVideo(d);
+  const isCompare = !split && d.variant === "compare" && d.options.length > 1 && d.options.length <= 3 && !showsVideo(d) && !keepsOwnArtifact(d);
   const oneClickActive = oneClick && (surface === "loop" || surface === "popup" || surface === "dock") &&
     d.status === "open" && !pending && intent === "decide";
   const instantCompare = oneClickActive && isCompare && d.options.length === 2;

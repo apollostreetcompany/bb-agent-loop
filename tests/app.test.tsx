@@ -1492,6 +1492,27 @@ describe("Video cards", () => {
     expect(calls(slot, "decide")).toHaveLength(0);
   });
 
+  it("keeps the film on the stage when the options carry their own previews", async () => {
+    const cards = (value: string) => ({ kind: "cards" as const, items: [{ label: "Length", value, tone: "neutral" as const }] });
+    const withPreviews = { ...film, id: "film-previews", options: film.options.map((o, i) => ({ ...o, preview: cards(i ? "23 min" : "21 min") })) };
+    const slot = mount("loop", [withPreviews]);
+    const card = await slot.findByTestId("loop-card");
+    expect(card.querySelector("video")?.getAttribute("src")).toBe(filmUrl);
+    fireEvent.click(slot.getByTestId("option-B"));
+    expect(card.querySelector("video")?.getAttribute("src")).toBe(filmUrl);
+    expect(calls(slot, "decide")).toHaveLength(0);
+    slot.lifecycle.unmount();
+    const inbox = mount("inbox/film-previews", [withPreviews]);
+    await inbox.findByRole("heading", { name: "Lighthouse film" });
+    expect(inbox.container.querySelector(".al-inspect video")?.getAttribute("src")).toBe(filmUrl);
+    inbox.lifecycle.unmount();
+    // The same holds for a picture: cards on the options never hide the picture the card asks about.
+    const still = { ...withPreviews, id: "still-previews", visualArtifact: { kind: "image" as const, assetUrl: posterUrl, alt: "Lighthouse still" } };
+    const pic = mount("loop", [still]);
+    const picCard = await pic.findByTestId("loop-card");
+    expect(picCard.querySelector("img.al-image")?.getAttribute("src")).toBe(posterUrl);
+  });
+
   it("plays the same film in Inbox and full-screen Inspect without picking", async () => {
     const slot = mount("inbox/film", [film]);
     await slot.findByRole("heading", { name: "Lighthouse film" });

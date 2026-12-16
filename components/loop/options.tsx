@@ -19,8 +19,19 @@ export function showsVideo(d: DecisionDetail) {
   return [d.visualArtifact, d.agentUpdateArtifact, ...d.options.map(o => o.preview)].some(a => a?.kind === "video");
 }
 
+// A card about one film or picture keeps it on the stage: options that carry another kind of preview (cards,
+// text) are not alternatives to look at side by side, so such a card is never laid out as Compare tiles.
+export function keepsOwnArtifact(d: DecisionDetail) {
+  const main = d.visualArtifact.kind;
+  return (main === "video" || main === "image") && d.options.some(o => o.preview && o.preview.kind !== main);
+}
+
 export function visibleArtifact(d: DecisionDetail, option?: DecisionOption) {
   if (d.agentUpdateArtifact && (option?.id ?? null) === d.agentChosenOptionId) return d.agentUpdateArtifact;
+  // The card's own film or picture stays on the stage unless the option shows the same kind of thing to compare
+  // with it. Otherwise a card whose options carry cards or text would never show the film or picture it asks about.
+  const main = d.visualArtifact.kind;
+  if ((main === "video" || main === "image") && option?.preview && option.preview.kind !== main) return d.visualArtifact;
   return option?.preview ?? d.visualArtifact;
 }
 
@@ -61,7 +72,7 @@ type OptionProps = {
 export const Options = memo(function Options({
   decision: d, title, selected, select, inspect, split, instantCompare = false, oneClickStage = false, onQuickPick,
 }: OptionProps) {
-  const compare = !split && d.variant === "compare" && d.options.length > 1 && d.options.length <= 3 && !showsVideo(d);
+  const compare = !split && d.variant === "compare" && d.options.length > 1 && d.options.length <= 3 && !showsVideo(d) && !keepsOwnArtifact(d);
   const ship = d.variant === "ship" && d.options.length <= 1;
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const described = (instantCompare && hoveredId && d.options.find(o => o.id === hoveredId)) || selected;

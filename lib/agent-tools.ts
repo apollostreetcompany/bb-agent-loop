@@ -84,10 +84,11 @@ const instructions = [
 ].join(" ");
 const decisionRequestInstructions = [
   "Shape every decision_request as a visual 2-option comparison (A vs B) whenever the choice can be framed that way.",
-  "Attach a preview to both Option A and Option B for side-by-side comparison in Compare view (stacking on narrow screens; split Inbox shows the selected option's preview): use html (self-contained CSS/SVG mockup, no external URLs or redirect tags), image (path on the invoking machine, HTTPS URL, or dataUri), diff (unified patch), code, or cards (key/value tradeoff metrics).",
+  "When the options are alternatives to look at, attach a preview to both Option A and Option B for side-by-side comparison in Compare view (stacking on narrow screens; split Inbox shows the selected option's preview): use html (self-contained CSS/SVG mockup, no external URLs or redirect tags), image (path on the invoking machine, HTTPS URL, or dataUri), diff (unified patch), code, or cards (key/value tradeoff metrics).",
   "Keep visual_artifact concrete and visual (comparison cards, screenshot, diff, or mockup) instead of a prose dump, and do not repeat the same text across subject, header, and option summaries.",
   "Each option needs a distinct id, short label, concrete tradeoff summary, and recommended: true on the option you endorse.",
   "Only send 3 to 5 options when alternatives cannot be narrowed to two, and only send 1 option with variant: ship and primary_action_verb for a single-action approval gate (use 2 options when you need a recorded decline).",
+  "A question about one film, picture or page (GO or NO GO, is it ready) carries it as visual_artifact and gives the options no previews.",
   "When the human must watch something before choosing, make visual_artifact a video ({ kind: \"video\", path (absolute, on BB's server machine) or url, title, caption, poster }) and give the options no previews; the card plays it in place and a tap on the player never picks.",
 ].join(" ");
 
