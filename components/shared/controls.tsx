@@ -127,6 +127,8 @@ export function useKeys(active: boolean, handler: (key: string, event: KeyboardE
         }
         return;
       }
+      // A focused player owns Space, Enter and the arrows. They play and seek; they never pick or switch cards.
+      if (target?.closest("video, audio")) return;
       if (event.repeat && !["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp", "j", "k"].includes(event.key)) return;
       if (event.key === "Enter" && target?.closest("a,button") && target.matches(":focus-visible") &&
           !target.closest("[data-al-pick]")) return;

@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useState, type SyntheticEvent } from "react";
 import { experimental_Diff as Diff, experimental_SourceCode as SourceCode, Markdown } from "@get-bb/plugin-sdk/app";
 import type { DecisionDetail, DecisionOption, VisualArtifact } from "../../lib/contract";
 import { DotMatrix } from "../company/dot-matrix";
@@ -19,6 +19,29 @@ function Picture({ image, thumbnail }: { image: Extract<VisualArtifact, { kind: 
   return <img className="al-image" alt={image.alt} title={image.caption} src={image.assetUrl} decoding="async"
     width={image.width} height={image.height} loading={thumbnail ? "lazy" : "eager"}
     referrerPolicy="no-referrer" onError={() => fail(true)} />;
+}
+
+// Presses on the player stay with the player, so playing or seeking never selects or picks an option.
+const keepToPlayer = (event: SyntheticEvent) => event.stopPropagation();
+
+function Film({ video, thumbnail }: { video: Extract<VisualArtifact, { kind: "video" }>; thumbnail: boolean }) {
+  const poster = video.posterUrl && imageSource(video.posterUrl) ? video.posterUrl : undefined;
+  const label = video.title || video.caption || "Video";
+  if (thumbnail) {
+    return <div className="al-video-thumb" data-testid="video-thumbnail">
+      {poster && <img alt="" src={poster} decoding="async" loading="lazy" referrerPolicy="no-referrer" />}
+      <span className="al-video-mark" role="img" aria-label={label}><Icon name="Play" className="al-icon" /></span>
+    </div>;
+  }
+  if (!safePreviewUrl(video.url)) {
+    return <div className="al-preview-missing"><Icon name="Video" className="al-icon" />{label}</div>;
+  }
+  return <figure className="al-video" onClick={keepToPlayer} onPointerDown={keepToPlayer} onPointerUp={keepToPlayer}
+    onKeyDown={keepToPlayer} onDoubleClick={keepToPlayer}>
+    <video className="al-video-player" src={video.url} poster={poster} aria-label={label}
+      controls playsInline preload="metadata" />
+    {video.caption && <figcaption>{video.caption}</figcaption>}
+  </figure>;
 }
 
 function Metrics({ artifact }: { artifact: Extract<VisualArtifact, { kind: "cards" }> }) {
@@ -77,6 +100,7 @@ export const Artifact = memo(function Artifact({ artifact, cacheKey, title, thum
     case "preview_url":
     case "html": return <Frame artifact={artifact} title={accessibleTitle} cacheKey={cacheKey} thumbnail={thumbnail} priority={priority} />;
     case "image": return <Picture key={artifact.assetUrl} image={artifact} thumbnail={thumbnail} />;
+    case "video": return <Film key={artifact.url} video={artifact} thumbnail={thumbnail} />;
     case "cards": return <Metrics artifact={artifact} />;
     case "diff":
     case "code":

@@ -201,6 +201,9 @@
 [data-al-root] [data-surface="pending"] { width: 100%; max-height: min(580px,70dvh); }
 [data-al-root] [data-surface="pending"] .al-card { box-shadow: var(--al-low); }
 [data-al-root] [data-surface="pending"] .al-stage { max-height: 172px; }
+/* A film needs room to be watched; the player caps its own height. */
+[data-al-root] .al-card .al-stage[data-kind="video"][data-ship] { max-height: none; }
+[data-al-root] [data-surface="pending"] .al-video-player { max-height: 260px; }
 @container al-column (max-width: 480px) {
   [data-al-root] .al-card { --al-pad: 13px; }
   [data-al-root] .al-card-tools { gap: 2px; }

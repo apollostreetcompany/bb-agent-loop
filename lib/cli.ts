@@ -11,7 +11,7 @@ import {
   type PluginRpcHandlers,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import type { RequestOptions } from "./agent-tools";
+import type { RequestOptions, WithdrawCaller } from "./agent-tools";
 import {
   decisionModeSchema,
   decisionTabSchema,
@@ -28,6 +28,7 @@ type CliRpc = Pick<PluginRpcHandlers<RpcContract>,
 >;
 interface CliDependencies {
   request(input: unknown, ctx: PluginCliContext & { projectId: string }, opts?: RequestOptions): Promise<unknown>;
+  withdraw(id: string, reason: string, by: WithdrawCaller): Promise<{ short_num: number }>;
   rpc: CliRpc;
 }
 
@@ -96,7 +97,7 @@ async function run(name: string, work: () => Promise<PluginCliResult>) {
       throw new PluginCliError(line(error.message), {
         code: error.code,
         hint: error.code === "not_found" ? findDecision
-          : ["answer", "reverse", "update-expired"].includes(name)
+          : ["answer", "reverse", "update-expired", "withdraw"].includes(name)
             ? "Run `bb loop show <id>` to check the current choice and option IDs."
             : hint,
       });
@@ -154,7 +155,7 @@ function deliveryOutput(asJson: boolean, result: Delivery) {
   return output(asJson, result, prefix + line(toastMessage));
 }
 
-export function registerCli(bb: BbPluginApi, { request, rpc }: CliDependencies) {
+export function registerCli(bb: BbPluginApi, { request, withdraw, rpc }: CliDependencies) {
   bb.cli.register(defineCli({
     name: "loop",
     summary: "Request, answer and reverse visual decisions. Check project health.",
@@ -313,6 +314,20 @@ export function registerCli(bb: BbPluginApi, { request, rpc }: CliDependencies) 
           deliveryOutput(o.json, await rpc.reverse(rpcContract.reverse.input.parse({
             id, reversedToOptionId: o.option, message: o.message,
           })))),
+      }),
+      withdraw: cliCommand({
+        summary: "Withdraw an open decision this thread or seat asked",
+        description: `bb loop withdraw 14 --reason "Sent a newer cut"`,
+        positionals,
+        options: {
+          reason: { type: "string", required: true, description: "Why the decision no longer applies" },
+          json,
+        },
+        // Only the asker may withdraw, so the caller is the thread running this command, never a flag.
+        run: ({ positionals: { id }, options: o }, ctx) => run("withdraw", async () => {
+          const result = await withdraw(id, o.reason, { projectId: ctx.projectId, threadId: ctx.threadId });
+          return output(o.json, result, `#${result.short_num}  Withdrawn  ${line(o.reason)}`);
+        }),
       }),
       health: cliCommand({
         summary: "Check project and function health",

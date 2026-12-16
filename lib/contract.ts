@@ -68,6 +68,16 @@ export const visualArtifactSchema = z.discriminatedUnion("kind", [
     title: z.string().max(160).optional(),
     url: z.string().min(1).max(2000),
   }),
+  z.object({
+    kind: z.literal("video"),
+    title: z.string().max(160).optional(),
+    caption: z.string().max(400).optional(),
+    artifactId: z.string().max(64).optional(),
+    /** Hash-addressed ranged route (/api/v1/plugins/<id>/http/video?id=...) or an HTTP(S) URL. */
+    url: z.string().min(1).max(2000),
+    /** Still shown before playback and in thumbnails (/http/asset?id=... or an HTTP(S) URL). */
+    posterUrl: z.string().min(1).max(2000).optional(),
+  }),
 ]);
 export type VisualArtifact = z.infer<typeof visualArtifactSchema>;
 

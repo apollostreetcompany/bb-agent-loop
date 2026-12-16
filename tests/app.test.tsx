@@ -18,6 +18,7 @@ import {
   type VisualArtifact,
 } from "../lib/contract";
 import { setProject } from "../components/shared/navigation";
+import { Artifact } from "../components/visual/artifact";
 import { ANCHOR_HIGHLIGHT_MS, ANCHOR_TTL_MS, clearPendingAnchor, setPendingAnchor } from "../components/shared/anchor";
 import { ADVANCE_DELAY_MS, UNDO_WINDOW_MS, flushPendingPick } from "../components/loop/undo-queue";
 
@@ -99,6 +100,17 @@ const expired = decision({
 const flight = decision({
   id: "active", subject: "Update the masthead", status: "in_progress",
   progressLines: [{ kind: "thinking", text: "Reading the comments", at: now }],
+});
+const filmUrl = "/api/v1/plugins/loop-test/http/video?id=vid_lighthouse";
+const posterUrl = "/api/v1/plugins/loop-test/http/asset?id=art_poster";
+// Sent as compare on purpose: a film must never sit inside a one-tap Compare tile.
+const film = decision({
+  id: "film", shortNum: 130, variant: "compare", subject: "Lighthouse film", header: "Can Lighthouse go out?",
+  visualArtifact: { kind: "video", url: filmUrl, posterUrl, title: "Lighthouse", caption: "Final cut, 23 minutes" },
+  options: [
+    { key: "A", id: "go", label: "GO", summary: "Publish as cut", notes: null, recommended: true, votes: 0, preview: null },
+    { key: "B", id: "hold", label: "NO GO", summary: "Hold for fixes", notes: null, recommended: false, votes: 0, preview: null },
+  ],
 });
 
 type Driver = RenderSlotOptions<RpcContract>;
@@ -1270,6 +1282,35 @@ describe("Blocking question", () => {
     expect(await slot.findByText("Decision unavailable")).toBeTruthy();
     expect(slot.queryByTestId("option-A")).toBeNull();
   });
+
+  it("never answers or dismisses the form from a key pressed on the film's player", async () => {
+    const asked = { ...film, mode: "blocking" as const, sourceKind: "native_blocking" as const };
+    let choice: ((index: number) => boolean) | undefined;
+    let action: ((key: sdk.ExperimentalQuestionFormAction) => boolean) | undefined;
+    vi.mocked(sdk.experimental_useQuestionFormHost).mockReturnValue({
+      shortcuts: new Map(), actionShortcuts: new Map(),
+      registerChoiceHandler(fn) { choice = fn; return () => { choice = undefined; }; },
+      registerActionHandler(fn) { action = fn; return () => { action = undefined; }; },
+    });
+    const submit = vi.fn(async () => {});
+    const cancel = vi.fn(async () => {});
+    const slot = renderSlot(pending, { interaction: { ...interaction, payload: { decisionId: "film" } }, submit, cancel },
+      host([asked]));
+    const video = (await slot.findByTestId("loop-card")).querySelector("video")!;
+    // Browsers make a player with controls focusable; jsdom needs the tabindex.
+    video.tabIndex = 0;
+    act(() => video.focus());
+    expect(document.activeElement).toBe(video);
+    for (const press of ["submit", "cancel"] as const) expect(action?.(press)).toBe(false);
+    expect(choice?.(0)).toBe(false);
+    fireEvent.keyDown(video, { key: "Enter" });
+    expect(submit).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+    act(() => video.blur());
+    act(() => { expect(choice?.(1)).toBe(true); });
+    expect(slot.getByTestId("option-B").getAttribute("aria-pressed")).toBe("true");
+    expect(submit).not.toHaveBeenCalled();
+  });
 });
 
 function healthFixture(override: Partial<CompanyHealthDetail> = {}): CompanyHealthDetail {
@@ -1403,6 +1444,79 @@ describe("Artifact safety and BB renderers", () => {
     const unsafe = mount("loop", [{ ...ship, visualArtifact: { kind: "preview_url", url: "javascript:alert(1)" } }]);
     await unsafe.findByText("Preview unavailable");
     expect(unsafe.container.querySelector("iframe")).toBeNull();
+  });
+});
+
+describe("Video cards", () => {
+  it("plays the film in place, never autoplays, and no press, key or seek on the player picks", async () => {
+    const slot = mount("loop", [film]);
+    const card = await slot.findByTestId("loop-card");
+    const video = card.querySelector("video")!;
+    expect(video).toBeTruthy();
+    expect(video.getAttribute("src")).toBe(filmUrl);
+    expect(video.getAttribute("poster")).toBe(posterUrl);
+    expect(video.hasAttribute("controls")).toBe(true);
+    expect(video.hasAttribute("playsinline")).toBe(true);
+    expect(video.getAttribute("preload")).toBe("metadata");
+    expect(video.hasAttribute("autoplay")).toBe(false);
+    expect(card.textContent).toContain("Final cut, 23 minutes");
+    // One-click is on, and the agent asked for compare, yet no one-tap tile exists.
+    expect(screen.getByRole("switch", { name: "1-click" }).getAttribute("aria-checked")).toBe("true");
+    expect(card.querySelector(".al-compare, .al-choice, .al-pick")).toBeNull();
+
+    for (const press of [fireEvent.pointerDown, fireEvent.pointerUp, fireEvent.mouseDown, fireEvent.mouseUp,
+      fireEvent.click, fireEvent.dblClick, fireEvent.touchStart, fireEvent.touchEnd]) press(video);
+    for (const media of [fireEvent.play, fireEvent.playing, fireEvent.seeking, fireEvent.seeked, fireEvent.timeUpdate,
+      fireEvent.volumeChange, fireEvent.pause, fireEvent.ended]) media(video);
+    // Each key alone: a key that opened Inspect would hide what the next key does.
+    const pressed = () => ["A", "B"].map(k => slot.getByTestId(`option-${k}`).getAttribute("aria-pressed")).join();
+    const before = pressed();
+    for (const key of ["Enter", " ", "ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown", "a", "b", "1", "j", "k", "f", "Escape"]) {
+      fireEvent.keyDown(video, { key });
+      expect(calls(slot, "decide"), key).toHaveLength(0);
+      expect(slot.queryByRole("button", { name: "Undo" }), key).toBeNull();
+      expect(screen.queryByTestId("artifact-fullscreen"), key).toBeNull();
+      expect(pressed(), key).toBe(before);
+    }
+    expect(card.textContent).not.toContain("Sending");
+    expect(slot.getByRole("heading", { name: "Lighthouse film" })).toBeTruthy();
+    expect(card.querySelector("video")).toBe(video);
+
+    // Choosing stays a deliberate press on a labelled control.
+    fireEvent.click(slot.getByTestId("option-B"));
+    expect(calls(slot, "decide")).toHaveLength(0);
+    expect(slot.getByTestId("option-B").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(slot.getByTestId("pick-A"));
+    expect(button("Undo")).toBeTruthy();
+    fireEvent.click(button("Undo"));
+    expect(calls(slot, "decide")).toHaveLength(0);
+  });
+
+  it("plays the same film in Inbox and full-screen Inspect without picking", async () => {
+    const slot = mount("inbox/film", [film]);
+    await slot.findByRole("heading", { name: "Lighthouse film" });
+    const side = slot.container.querySelector(".al-inspect video")!;
+    expect(side.getAttribute("src")).toBe(filmUrl);
+    fireEvent.click(side);
+    fireEvent.keyDown(side, { key: "Enter" });
+    expect(calls(slot, "decide")).toHaveLength(0);
+    slot.lifecycle.unmount();
+
+    const inspect = mount("decision/film", [film]);
+    const full = within(await screen.findByTestId("artifact-fullscreen")).getByLabelText("Lighthouse");
+    expect(full.tagName).toBe("VIDEO");
+    fireEvent.click(full);
+    for (const key of [" ", "Enter", "Escape"]) fireEvent.keyDown(full, { key });
+    expect(screen.getByTestId("artifact-fullscreen")).toBeTruthy();
+    expect(calls(inspect, "decide")).toHaveLength(0);
+  });
+
+  it("shows the poster and a play mark as a thumbnail, never a player", () => {
+    const view = render(<Artifact artifact={film.visualArtifact} title="Lighthouse" cacheKey="film" thumbnail />);
+    const thumb = view.getByTestId("video-thumbnail");
+    expect(thumb.querySelector("img")?.getAttribute("src")).toBe(posterUrl);
+    expect(view.getByRole("img", { name: "Lighthouse" })).toBeTruthy();
+    expect(view.container.querySelector("video")).toBeNull();
   });
 });
 

@@ -184,13 +184,39 @@ Use `path` (resolved on the requesting machine, up to 10 MiB), `url` (HTTP/HTTPS
 }
 ```
 
+### The human must watch something
+
+When the choice depends on a film, cut, or recording, send the video itself as `visual_artifact`. The card plays it in place: it never autoplays, and pressing play, seeking, or tapping the player never picks an option. Leave the options without a `preview`, so the human watches first and then presses GO or NO GO.
+
+```json
+{
+  "subject": "Lighthouse film",
+  "header": "Can the Lighthouse film go out?",
+  "visual_artifact": {
+    "kind": "video",
+    "path": "/srv/films/lighthouse/final.mp4",
+    "title": "Lighthouse",
+    "caption": "Final cut, 23 minutes",
+    "poster": "/srv/films/lighthouse/poster.jpg"
+  },
+  "options": [
+    { "id": "go", "label": "GO", "summary": "Publish this cut.", "recommended": true },
+    { "id": "hold", "label": "NO GO", "summary": "Hold it and send fixes in the note." }
+  ],
+  "mode": "async",
+  "expires_in_minutes": null
+}
+```
+
+A `path` must be absolute and on the machine that runs BB's server. Agent Loop copies the file once (MP4, MOV, or WebM, up to 4 GiB) and refuses when the copy would leave less than 20 GiB free. If the file is elsewhere or the disk is short, pass `url` instead (HTTP/HTTPS or `/api/v1/plugins/`). When a newer cut replaces the card, withdraw the old one with `decision_withdraw` and a reason.
+
 ## Field reference
 
 - `subject`: 3 to 120 characters. `header`: 5 to 280 characters. Put extra background in `context_markdown`.
 - `estimated_minutes`: 1 to 30. `urgency`: `normal` or `urgent`. `function_name`: overrides the inferred crew role.
-- `variant`: `compare` (2 to 5 options, automatic when 2 to 3 options all have a `preview`), `stage` (2 to 5 options), or `ship` (1 to 5 options, pair with `primary_action_verb` such as `"Publish"`).
+- `variant`: `compare` (2 to 5 options, automatic when 2 to 3 options all have a `preview`; a card with a video shows as `stage`), `stage` (2 to 5 options), or `ship` (1 to 5 options, pair with `primary_action_verb` such as `"Publish"`).
 - Optional option fields: `key` (`A` to `E`), `notes`, `recommended`, `votes`, and `preview`.
-- Supported artifact kinds: `html` (`html`), `image` (`alt` plus one of `path`, `url`, or `dataUri`), `diff` (`diff`, optional `filename`), `code` (`code`, `language`), `markdown` (`markdown`), `cards` (`items` of `label`, `value`, optional `detail` and `tone`), and `preview_url` (`url`).
+- Supported artifact kinds: `html` (`html`), `image` (`alt` plus one of `path`, `url`, or `dataUri`), `diff` (`diff`, optional `filename`), `code` (`code`, `language`), `markdown` (`markdown`), `cards` (`items` of `label`, `value`, optional `detail` and `tone`), `preview_url` (`url`), and `video` (one of `path` or `url`, optional `title`, `caption`, and `poster`, an absolute image path or a URL).
 - `mode`: `async` (default) returns `decision_id`, `short_num`, `status`, `expires_at`, and `panel_path` so you keep working. Use `blocking` only when you must wait.
 - `expires_in_minutes`: defaults to 60 for `async` and 30 for `blocking`, up to 10080, or `null` for no deadline. Set `fallback_option_id` to the option you intend to take if time runs out.
 - Conversation context anchoring from the active BB thread is attempted automatically (best effort) when called via `decision_request` or `bb loop ask`.
@@ -212,6 +238,8 @@ After expiry, proceed with your best judgment and immediately call `decision_upd
 
 For a different approach, replace `chosen_option_id` with `custom_choice_label`. Include exactly one. The updated `artifact` is optional.
 
+If an open card no longer applies, call `decision_withdraw` with `{"decision_id":"#14","reason":"Sent a newer cut"}`. Only the thread or crew seat that asked can withdraw it. The card leaves Needs you, the reason is recorded, and no option is chosen.
+
 ## Use the CLI
 
 All commands accept `--json`. Use a full ID, a number such as `14`, or a quoted `'#14'`. Run `ask` inside the requesting thread for automatic delivery and conversation anchoring. Pass `--turn-id`, `--message-id`, or `--excerpt` to set explicit anchor metadata. Outside a thread, pass `--project` and read the result with `show`.
@@ -228,6 +256,7 @@ bb loop answer 14 --option fri --note "Use matte stock" --json
 bb loop update-expired 15 --option mon --summary "Requested another proof" --json
 bb loop update-expired 16 --custom "Wednesday" --summary "Reserved the next press slot" --json
 bb loop reverse 15 --option fri --message "Keep the Friday slot" --json
+bb loop withdraw 17 --reason "Sent a newer cut" --json
 bb loop health --project proj_1 --include-dormant --json
 bb loop metric set --project proj_1 --function design --key proofs --label "Approved proofs" \
   --value 2 --delta +1 --provenance measured --href https://example.org/proofs --ttl-hours 48 --json

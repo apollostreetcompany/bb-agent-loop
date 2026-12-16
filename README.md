@@ -30,7 +30,7 @@ Git installs run `npm install --omit=dev --omit=optional --ignore-scripts` and c
 
 - **Loop mode by default and 1-click pop-up:** Opening **Decisions** lands directly in card-by-card Loop triage (`Loop (N) | Inbox | Company`). Outside Agent Loop screens, click the floating `Loop` pill, press `Mod+Shift+L`, or click a card in the expanded dock strip to open the floating triage pop-up right over your current thread.
 - **One-click A vs B picking with Undo:** One-click mode defaults to on (persisted per browser). On 2-option open `compare` cards in Loop or the pop-up, clicking Option A or Option B (or pressing `A` / `B`) shows an immediate sending notice with an up to 2-second cancelable Undo window before dispatching to the agent (switching cards or views, closing the pop-up, or unmounting flushes immediately). Single-option approval cards (`ship`) act in one click; 3-option cards with previews on all three default to `compare` (select then submit, no inline `Pick`), while `stage` cards preview on row click and expose an inline `Pick` button. Toggle 1-click off to return to select-then-submit.
-- **Dual-pane Inbox and spatial comment pins:** Switch to **Inbox** for a dual-pane layout covering `Needs you`, `In progress`, and `Expired & decided`. Open any decision in full-screen inspect to review HTML/SVG mockups, images, diffs, code, markdown, or structured cards, place coordinate-pinned comments, and send comment batches on active (`open` or `in_progress`) and `expired` decisions (`decided` and `reversed` cards cannot send comment batches).
+- **Dual-pane Inbox and spatial comment pins:** Switch to **Inbox** for a dual-pane layout covering `Needs you`, `In progress`, and `Expired & decided`. Open any decision in full-screen inspect to review HTML/SVG mockups, images, videos, diffs, code, markdown, or structured cards, place coordinate-pinned comments, and send comment batches on active (`open` or `in_progress`) and `expired` decisions (`decided` and `reversed` cards cannot send comment batches).
 - **Conversation anchor:** When a decision is created from `decision_request`, `interaction.pending`, `crew`, or `bb loop ask`, Agent Loop captures best-effort anchor metadata (`rowId`, `turnId`, `messageId`, `itemId`, `toolCallId`, `interactionId`, `seq`, `messageSeq`, `timestamp`, and a plain-text `excerpt`), which may be partial or `null`. **Jump to context** opens the originating thread and scrolls to and highlights the matched row when present, falling back to opening the thread.
 - **Expired retention and reversal:** Async decisions default to a 60-minute expiry and blocking decisions to 30 minutes (or `null` / `--expires none` for no deadline). Expired cards remain in history so agents can log what they chose via `decision_update_expired`, and humans can reverse a decided or expired choice to another listed option (notifying the originating thread or crew seat when present; threadless CLI decisions save locally).
 - **Automatic bridges:** Pending BB provider approvals and questions bridge into the same queue and settle natively (multi-question provider forms with additional required questions must be answered in the originating thread). When the `crew` plugin is installed, open human questions and merge requests sync automatically (with history fallback) and replies route back to the current seat address even after a handover.
@@ -57,6 +57,9 @@ instructions: |
 - `decision_request` — Create an `async` or `blocking` visual decision with `visual_artifact` and 1 to 5 options.
 - `decision_update_expired` — Record the option (or `custom_choice_label`) chosen after expiry with a summary and optional artifact.
 - `decision_status` — Inspect recent choices, notes, comment pins, and reversals for the current thread or crew seat.
+- `decision_withdraw` — Withdraw your own open decision with a reason. It leaves Needs you and records no choice.
+
+A `video` artifact (`path` on BB's server machine, or `url`) plays in the card with native controls. It never autoplays, and playing or seeking never picks an option.
 
 See [skills/agent-loop/SKILL.md](skills/agent-loop/SKILL.md) for the field reference and ready-to-copy 2-option templates (enforced character and validation limits live in [lib/agent-tools.ts](lib/agent-tools.ts)).
 
@@ -75,6 +78,7 @@ bb loop show 14 --json
 bb loop answer 14 --option fri --note "Use matte stock" --json
 bb loop update-expired 15 --option mon --summary "Added one review" --json
 bb loop reverse 15 --option fri --message "Keep Friday" --json
+bb loop withdraw 17 --reason "Sent a newer cut" --json
 bb loop health --project proj_1 --include-dormant --json
 bb loop metric set --project proj_1 --function design --key proofs --label "Approved proofs" --value 2 --json
 bb loop metric delete --project proj_1 --function design --key proofs --json
@@ -83,7 +87,7 @@ bb loop sync --project proj_1 --json
 
 ## Storage and privacy
 
-Decisions, events, and metadata live locally in BB's plugin SQLite database (`<bb-data-dir>/plugins/agent-loop/data.db`). Image assets are stored content-addressed beside it. No external network service or account is required.
+Decisions, events, and metadata live locally in BB's plugin SQLite database (`<bb-data-dir>/plugins/agent-loop/data.db`). Image and video assets are stored content-addressed beside it. No external network service or account is required.
 
 ## Development
 

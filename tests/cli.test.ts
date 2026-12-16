@@ -191,6 +191,32 @@ describe("bb loop", () => {
     });
   });
 
+  it("withdraws a card only from the thread that asked, and a terminal card only from a terminal", async () => {
+    const { harness, json } = start();
+    await json(ask);
+    const stranger = await harness.runCli(["withdraw", "1", "--reason", "Not mine", "--json"],
+      { ...context, threadId: "thr_other" });
+    expect(stranger.exitCode).not.toBe(0);
+    expect(JSON.parse(stranger.stdout)).toMatchObject({ ok: false, error: { code: "forbidden", hint: expect.stringContaining("bb loop show") } });
+    expect((await harness.runCli(["withdraw", "1", "--reason", "No thread", "--json"], {})).exitCode).not.toBe(0);
+    expect((await json(["show", "1"])).decision.status).toBe("open");
+
+    expect(await json(["withdraw", "#1", "--reason", "Sent a newer cut"])).toMatchObject({
+      short_num: 1, status: "decided", selected_option_id: null, withdrawn: true,
+    });
+    const { decision } = await json(["show", "1"]);
+    expect(decision.events.at(-1)).toMatchObject({ eventType: "withdrawn", summary: "Withdrawn: Sent a newer cut" });
+    const again = await harness.runCli(["withdraw", "1", "--reason", "Again", "--json"], context);
+    expect(JSON.parse(again.stdout)).toMatchObject({ ok: false, error: { code: "conflict" } });
+
+    const local = await json([...ask, "--project", "proj_local"], {});
+    expect((await harness.runCli(["withdraw", String(local.short_num), "--reason", "Wrong film", "--json"], context)).exitCode)
+      .not.toBe(0);
+    expect((await harness.runCli(["withdraw", String(local.short_num), "--reason", "Wrong film"], {})).stdout)
+      .toBe(`#${local.short_num}  Withdrawn  Wrong film\n`);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+  });
+
   it("forwards project metrics, defaults and health filters through the shared handlers", async () => {
     const createEngine = vi.spyOn(health, "createHealthEngine");
     onTestFinished(() => { vi.restoreAllMocks(); });

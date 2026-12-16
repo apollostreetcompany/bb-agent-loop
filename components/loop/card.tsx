@@ -10,7 +10,7 @@ import { hasAnchorTarget, setPendingAnchor } from "../shared/anchor";
 import { Agent, Tool, decisionCopy, sameCopy, useClock, useKeys } from "../shared/controls";
 import { Icon } from "../ui/icon";
 import { Inspect } from "../visual/inspect";
-import { currentChoice, defaultOption, HistoryBanner, Options, visibleArtifact } from "./options";
+import { currentChoice, defaultOption, HistoryBanner, Options, showsVideo, visibleArtifact } from "./options";
 import { consumeRestoredDraft, flushPendingPick } from "./undo-queue";
 import { useDispatch, type Intent } from "./use-dispatch";
 import "./card.css";
@@ -33,6 +33,7 @@ type CardProps = {
 
 function status(d: DecisionDetail) {
   if (d.status === "reversed" || d.reversedToOptionKey) return `Reversed to ${d.reversedToOptionKey}`;
+  if (d.status === "decided" && !d.selectedOptionKey && d.events.some(e => e.eventType === "withdrawn")) return "Withdrawn";
   if (d.status === "decided") return d.selectedOptionKey ? `Decided · ${d.selectedOptionKey}` : "Decided";
   if (d.status === "expired") {
     const label = d.agentChosenOptionKey ?? d.agentCustomChoiceLabel;
@@ -121,8 +122,11 @@ function PendingKeys({ choose, submit, cancel, enabled }: {
   const host = experimental_useQuestionFormHost();
   useEffect(() => {
     if (!enabled) return;
-    const offChoice = host.registerChoiceHandler(index => index >= 0 && index < 9 && choose(index));
+    // While the player has focus, its keys play, pause and seek. They never answer or dismiss the form.
+    const onPlayer = () => !!document.activeElement?.closest("video, audio");
+    const offChoice = host.registerChoiceHandler(index => index >= 0 && index < 9 && !onPlayer() && choose(index));
     const offAction = host.registerActionHandler(action => {
+      if (onPlayer()) return false;
       if (action === "submit") submit();
       else if (action === "cancel") cancel();
       else return false;
@@ -177,7 +181,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
     activeEditor === "ask" || activeEditor === "reject" ? activeEditor : "decide";
   const draft = historical ? "message" : activeEditor || "note";
   const text = drafts[draft];
-  const isCompare = !split && d.variant === "compare" && d.options.length > 1 && d.options.length <= 3;
+  const isCompare = !split && d.variant === "compare" && d.options.length > 1 && d.options.length <= 3 && !showsVideo(d);
   const oneClickActive = oneClick && (surface === "loop" || surface === "popup" || surface === "dock") &&
     d.status === "open" && !pending && intent === "decide";
   const instantCompare = oneClickActive && isCompare && d.options.length === 2;

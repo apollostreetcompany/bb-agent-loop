@@ -1,6 +1,6 @@
 import type { BbPluginApi, PluginAgentToolContext, PluginCliContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { artifactInputSchema, type createArtifacts } from "./artifacts";
+import { artifactInputSchema, readsPath, type createArtifacts } from "./artifacts";
 import type { createCrewBridge } from "./bridge-crew";
 import { captureThreadAnchor } from "./bridge-interactions";
 import {
@@ -61,12 +61,15 @@ const statusSchema = z.strictObject({
   limit: z.number().int().min(1).max(10).default(5),
 });
 
+const withdrawSchema = z.strictObject({ decision_id: text(64), reason: text(500) });
+
 type RequestContext = PluginCliContext & { projectId: string };
 export type RequestOptions = { anchor?: ConversationAnchor | null; fromCli?: boolean };
+export type WithdrawCaller = { projectId?: string | null; threadId?: string | null };
 type AgentDecision = Pick<DecisionDetail, keyof DecisionSummary | "humanNote" | "commentPins">;
 const MAX_FORM_BYTES = 64 * 1024;
 const MAX_WAIT = 7 * 24 * 60 * 60 * 1000;
-const tools = ["decision_request", "decision_update_expired", "decision_status"];
+const tools = ["decision_request", "decision_update_expired", "decision_status", "decision_withdraw"];
 const instructions = [
   "Use decision_request by default whenever the tool is available, for every human choice and approval in every crew seat and thread.",
   'Replace prose walls and crew_send(to: "human", kind: "question") with decision_request. Reserve crew_send(to: "human", kind: "info") for updates that need no reply.',
@@ -76,6 +79,7 @@ const instructions = [
   "Give every request a short subject, a one-sentence header question, and a visual_artifact.",
   "Use mode: async to keep working on independent tasks, or mode: blocking only when the answer gates your next step.",
   "After expiry, proceed with your best judgment and immediately call decision_update_expired with your choice and summary. Follow any reversal immediately.",
+  "If the human must watch a film, send it as a video visual_artifact. Withdraw a card that no longer applies with decision_withdraw.",
   "See the agent-loop skill for compact 2-option visual JSON templates.",
 ].join(" ");
 const decisionRequestInstructions = [
@@ -84,6 +88,7 @@ const decisionRequestInstructions = [
   "Keep visual_artifact concrete and visual (comparison cards, screenshot, diff, or mockup) instead of a prose dump, and do not repeat the same text across subject, header, and option summaries.",
   "Each option needs a distinct id, short label, concrete tradeoff summary, and recommended: true on the option you endorse.",
   "Only send 3 to 5 options when alternatives cannot be narrowed to two, and only send 1 option with variant: ship and primary_action_verb for a single-action approval gate (use 2 options when you need a recorded decline).",
+  "When the human must watch something before choosing, make visual_artifact a video ({ kind: \"video\", path (absolute, on BB's server machine) or url, title, caption, poster }) and give the options no previews; the card plays it in place and a tap on the player never picks.",
 ].join(" ");
 
 function receipt(d: DecisionSummary) {
@@ -163,8 +168,8 @@ export function registerAgentTools(bb: BbPluginApi, store: DecisionStore, crew: 
       const hostId = threadId ? environment?.hostId : source?.hostId;
       const cwd = threadId ? ctx.cwd ?? environment?.path ?? undefined : source?.path;
       if (environment?.projectId && environment.projectId !== projectId)
-        refuse("The image environment belongs to another project.", "forbidden");
-      if (!hostId) refuse("Could not locate the image host. Attach an image URL or data URI.");
+        refuse("The file's environment belongs to another project.", "forbidden");
+      if (!hostId) refuse("Could not locate the file's machine. Attach a URL, or an image data URI.");
       location = { hostId, cwd };
     }
     return {
@@ -230,7 +235,7 @@ export function registerAgentTools(bb: BbPluginApi, store: DecisionStore, crew: 
     const data = decisionRequestSchema.parse(input);
     const { mode, options, visual_artifact: visual, expires_in_minutes: expires } = data;
     if (mode === "blocking" && !ctx.threadId) refuse("Blocking requests need a thread.");
-    const needsPath = [visual, ...options.map(o => o.preview)].some(v => v?.kind === "image" && !!v.path);
+    const needsPath = [visual, ...options.map(o => o.preview)].some(readsPath);
     const [{ location, origin }, capturedAnchor] = await Promise.all([
       caller(ctx, needsPath),
       ctx.threadId ? captureThreadAnchor(bb, ctx.threadId, {
@@ -271,6 +276,22 @@ export function registerAgentTools(bb: BbPluginApi, store: DecisionStore, crew: 
     return refuse("Only the originating thread or current crew seat can update this decision.", "forbidden");
   }
 
+  // Only the asker may take its own card back: the same thread, the same crew
+  // seat after a handover, or a terminal for a card sent from a terminal.
+  async function withdraw(id: string, reason: string, by: WithdrawCaller) {
+    const d = store.require(id);
+    let asker = !by.projectId || by.projectId === d.projectId;
+    if (asker && !by.threadId) asker = !d.threadId && !d.memberAddress;
+    else if (asker && by.threadId !== d.threadId) {
+      const member = d.memberAddress ? await crew.resolveMemberOfThread(by.threadId!) : null;
+      asker = !!member && member.memberAddress === d.memberAddress && (!member.projectId || member.projectId === d.projectId);
+    }
+    if (!asker) refuse("Only the thread or crew seat that asked can withdraw this decision.", "forbidden");
+    if (d.sourceKind !== "native_async" && d.sourceKind !== "native_blocking")
+      refuse("Only a decision sent with decision_request or bb loop ask can be withdrawn.", "conflict");
+    return { ...compact(store.markWithdrawn(d.id, reason)), withdrawn: true };
+  }
+
   bb.agents.registerTool({
     name: tools[0], parameters: decisionRequestSchema,
     description: "Ask a human to choose visually. Default to 2 options (A vs B) with a preview on both, distinct tradeoffs, and one recommended pick. Use blocking only when work must wait.",
@@ -284,7 +305,7 @@ export function registerAgentTools(bb: BbPluginApi, store: DecisionStore, crew: 
     execute: (input, ctx) => asTool(async () => {
       const d = await owned(input.decision_id, ctx);
       const visual = input.artifact;
-      const location = visual?.kind === "image" && visual.path ? (await caller(ctx, true)).location : undefined;
+      const location = readsPath(visual) ? (await caller(ctx, true)).location : undefined;
       const artifact = visual ? await artifacts.ingest(visual, location) : undefined;
       const updated = store.recordAgentExpiredUpdate({
         id: d.id, chosenOptionId: input.chosen_option_id, customChoiceLabel: input.custom_choice_label,
@@ -303,11 +324,18 @@ export function registerAgentTools(bb: BbPluginApi, store: DecisionStore, crew: 
       return { decisions: visible.map(compact) };
     }),
   });
+  bb.agents.registerTool({
+    name: tools[3], parameters: withdrawSchema,
+    description: "Withdraw your own open decision when it no longer applies, with a short reason. It takes the card out of Needs you and records no choice.",
+    presentation: { label: { pending: "Withdrawing a decision", completed: "Withdrew a decision" } },
+    execute: (input, ctx) => asTool(() => withdraw(input.decision_id, input.reason, ctx)),
+  });
   bb.agents.configure(ctx => ({ tools: ctx.origin.pluginId === "side-chat" ? [] : tools, skills: ["agent-loop"] }));
   bb.agents.contributeInstructions(() => instructions);
 
   return {
     request,
+    withdraw,
     changed(d: DecisionDetail) {
       // A redirect queues its own message. Release the form so the thread can take that turn.
       if (d.status !== "open" && !(d.status === "decided" && d.selectedOptionId && d.deliveryStatus === "pending"))

@@ -1,3 +1,6 @@
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createFakePluginHost,
@@ -49,11 +52,11 @@ function fixture() {
 }
 
 describe("Agent Loop tools", () => {
-  it("registers three tools across providers, including the skill alone in side chat", async () => {
+  it("registers four tools across providers, including the skill alone in side chat", async () => {
     const { harness } = fixture();
     for (const id of ["codex", "claude-code", "acp", "pi"]) {
       const config = await harness.resolveAgentConfiguration(makePluginAgentConfigurationContext({ provider: { id } }));
-      expect(config.tools.map(t => t.name)).toEqual(["decision_request", "decision_update_expired", "decision_status"]);
+      expect(config.tools.map(t => t.name)).toEqual(["decision_request", "decision_update_expired", "decision_status", "decision_withdraw"]);
       expect(config.tools[2].presentation).toMatchObject({ suppress: true });
       expect(config.skills).toEqual(["agent-loop"]);
     }
@@ -338,6 +341,82 @@ describe("Agent Loop tools", () => {
       pins: [{ text: "Lighten this edge" }], agent_chosen_option_id: "sea" }]);
     expect(result.decisions[0]).not.toHaveProperty("visualArtifact");
     expect((await tool({ limit: 1 }, "decision_status")).decisions).toHaveLength(1);
+  });
+
+  it("sends a film from BB's machine as a playable card and refuses a path on another machine", async () => {
+    const { harness, detail, tool } = fixture();
+    const dir = await mkdtemp(join(tmpdir(), "al-tool-video-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const path = join(dir, "lighthouse.mp4");
+    await copyFile(fileURLToPath(new URL("./fixtures/one-second.mp4", import.meta.url)), path);
+    harness.sdk.stub("system.config", async () => ({ primaryHostId: "server" }) as never);
+    harness.sdk.stub("environments.get", async () => ({ hostId: "server", path: dir }));
+    const card = {
+      ...ask, subject: "Lighthouse film", header: "Can Lighthouse go out?",
+      visual_artifact: { kind: "video", path, title: "Lighthouse", caption: "Final cut" },
+      options: [
+        { id: "go", label: "GO", summary: "Publish as cut", recommended: true },
+        { id: "hold", label: "NO GO", summary: "Hold for fixes" },
+      ],
+    };
+    const sent = await tool(card);
+    const d = await detail(String(sent.short_num));
+    expect(d).toMatchObject({ variant: "stage", visualArtifact: { kind: "video", title: "Lighthouse", caption: "Final cut",
+      url: expect.stringMatching(/^\/api\/v1\/plugins\/agent-loop\/http\/video\?id=vid_/) } });
+    expect(JSON.stringify(d)).not.toContain(dir);
+    expect(harness.sdk.callsTo("files.read")).toHaveLength(0);
+    const res = await harness.fetchHttp("GET", (d.visualArtifact as { url: string }).url.replace("/api/v1/plugins/agent-loop/http", ""),
+      { headers: { Range: "bytes=0-7" } });
+    expect(res.status).toBe(206);
+    expect(Buffer.from(await res.arrayBuffer()).toString("latin1", 4, 8)).toBe("ftyp");
+
+    harness.sdk.stub("environments.get", async () => ({ hostId: "laptop", path: dir }));
+    const remote = await harness.callAgentTool("decision_request", card, ctx);
+    expect(remote).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/another machine.*url/) }] });
+    expect(await harness.callRpc("counts", {})).toMatchObject({ needsYou: 1 });
+  });
+
+  it("lets only the asking thread or seat withdraw its open card, recording the reason and no choice", async () => {
+    const { harness, detail, tool } = fixture();
+    harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: { threadId?: string } }) =>
+      method === "memberOfThread"
+        ? { member: input.threadId === "successor" ? { key: "cos", address: "cos@team", projectId: "p" } : null }
+        : { messages: [{ status: "delivered" }] });
+    await tool(ask);
+    const withdraw = { decision_id: "#1", reason: "Sent a newer cut" };
+    for (const caller of [{ ...ctx, threadId: "other" }, { ...ctx, projectId: "foreign" }]) {
+      expect(await harness.callAgentTool("decision_withdraw", withdraw, caller))
+        .toMatchObject({ isError: true, content: [{ text: "Only the thread or crew seat that asked can withdraw this decision." }] });
+    }
+    expect((await detail()).status).toBe("open");
+    await expect(harness.callAgentTool("decision_withdraw", { ...withdraw, reason: "  " }, ctx)).rejects.toThrow(/arguments are invalid/);
+
+    expect(await tool(withdraw, "decision_withdraw")).toMatchObject({
+      short_num: 1, status: "decided", selected_option_id: null, withdrawn: true,
+    });
+    const d = await detail();
+    expect(d).toMatchObject({ status: "decided", selectedOptionId: null, unread: false });
+    expect(d.events.at(-1)).toMatchObject({ eventType: "withdrawn", actorKind: "agent", summary: "Withdrawn: Sent a newer cut",
+      payload: { reason: "Sent a newer cut" } });
+    expect(await harness.callRpc("counts", {})).toMatchObject({ needsYou: 0 });
+    expect(await harness.callAgentTool("decision_withdraw", withdraw, ctx)).toMatchObject({ isError: true,
+      content: [{ text: "Only an open decision can be withdrawn." }] });
+
+    // A crew seat keeps its cards across a handover to a new thread.
+    harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) =>
+      method === "memberOfThread" ? { member: { key: "cos", address: "cos@team", projectId: "p" } }
+        : { messages: [{ status: "delivered" }] });
+    await tool(ask, "decision_request", { ...ctx, threadId: "first-seat-thread" });
+    expect(await tool({ decision_id: "#2", reason: "Superseded" }, "decision_withdraw", { ...ctx, threadId: "successor" }))
+      .toMatchObject({ short_num: 2, withdrawn: true });
+  });
+
+  it("releases a blocking form when its asker withdraws the card", async () => {
+    const { block, tool, detail } = fixture();
+    const { answer } = await block();
+    await tool({ decision_id: "#1", reason: "Asked in the wrong thread" }, "decision_withdraw");
+    expect(await answer).toMatchObject({ status: "decided", cancelled: true });
+    expect((await detail()).events.map(e => e.eventType)).toEqual(["created", "withdrawn"]);
   });
 
   it("uses only public SDK imports and the declared third-party dependencies in this package", () => {

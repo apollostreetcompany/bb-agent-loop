@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, unlink, writeFile } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { chmod, copyFile, lstat, mkdir, open, rename, statfs, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, posix, win32 } from "node:path";
+import { Readable } from "node:stream";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type Database from "better-sqlite3";
 import { z } from "zod";
@@ -9,6 +10,43 @@ import { visualArtifactSchema, visualCardItemSchema, type VisualArtifact } from 
 
 const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_BASE64 = 4 * Math.ceil(MAX_BYTES / 3);
+const MAX_VIDEO = 4 * 1024 ** 3;
+const FREE_FLOOR = 20 * 1024 ** 3;
+const videoTypes = { "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm" } as const;
+type VideoMime = keyof typeof videoTypes;
+// ISO media brands that hold a still image or audio alone, not a film.
+const stillOrAudio = new Set(["avif", "avis", "heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1",
+  "M4A ", "M4B ", "M4P ", "F4A ", "F4B ", "jp2 ", "jpx ", "crx "]);
+const ANOTHER_MACHINE = "This video is on another machine than BB's server. Pass its address as url instead of path.";
+
+/** Identify a film by its first bytes: an ISO media ftyp box (MP4, MOV) or a WebM EBML header. */
+export function sniffVideo(head: Buffer): VideoMime | null {
+  if (head.length >= 12 && head.toString("latin1", 4, 8) === "ftyp") {
+    const brand = head.toString("latin1", 8, 12);
+    if (stillOrAudio.has(brand)) return null;
+    return brand === "qt  " ? "video/quicktime" : "video/mp4";
+  }
+  if (head.length >= 8 && head.readUInt32BE(0) === 0x1a45dfa3 && head.subarray(4, 64).includes("webm", 0, "latin1"))
+    return "video/webm";
+  return null;
+}
+
+/**
+ * One satisfiable byte range, "all" for the whole file, or null for 416. Another
+ * unit or several ranges (which media elements never send) get the whole file.
+ */
+export function byteRange(header: string | undefined, size: number): { start: number; end: number } | "all" | null {
+  const spec = header === undefined ? null : /^\s*bytes\s*=(.*)$/i.exec(header);
+  if (!spec || spec[1].includes(",")) return "all";
+  const match = /^(\d*)-(\d*)$/.exec(spec[1].trim());
+  if (!match || (!match[1] && !match[2]) || size < 1) return null;
+  const last = size - 1;
+  const [start, end] = match[1]
+    ? [Number(match[1]), match[2] ? Math.min(Number(match[2]), last) : last]
+    : [Math.max(0, size - Number(match[2])), last];
+  if (!Number.isSafeInteger(start) || start > end || start > last || (!match[1] && Number(match[2]) < 1)) return null;
+  return { start, end };
+}
 const PREVIEW_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data:; frame-ancestors 'self'";
 const extensions = {
   "image/png": "png",
@@ -35,10 +73,11 @@ function isPreviewUrl(value: string) {
   }
 }
 
-const [html, image, diff, code, markdown, cards, preview] = visualArtifactSchema.options;
+const [html, image, diff, code, markdown, cards, preview, video] = visualArtifactSchema.options;
 const urlSchema = preview.shape.url.refine(isPreviewUrl, "Use an HTTP, HTTPS or BB plugin URL.");
 const nonblank = (schema: z.ZodString) => schema.regex(/\S/, "Add visible content.");
 const documentInput = nonblank(html.shape.inlineHtml).optional();
+const isAbsolute = (path: string) => posix.isAbsolute(path) || win32.isAbsolute(path);
 
 // Inputs can come from the agent tool or the locked RPC contract. IDs and
 // preview URLs for inline content are always derived here, never caller-supplied.
@@ -62,7 +101,24 @@ export const artifactInputSchema = z.discriminatedUnion("kind", [
     label: nonblank(visualCardItemSchema.shape.label), value: nonblank(visualCardItemSchema.shape.value),
   })).min(1).max(12) }),
   preview.extend({ url: urlSchema }),
+  // A path is copied once into the plugin's assets by content address; a url is played where it is.
+  video.omit({ artifactId: true, url: true, posterUrl: true }).extend({
+    path: nonblank(z.string().max(4096)).optional(),
+    url: urlSchema.optional(),
+    /** Absolute image path on the asking machine, or an image URL. */
+    poster: nonblank(z.string().max(4096)).optional(),
+    posterUrl: urlSchema.optional(),
+  }).refine((v) => Boolean(v.path) !== Boolean(v.url), "Supply one video path or URL.")
+    .refine((v) => !(v.poster && v.posterUrl), "Supply one poster."),
 ]);
+export type ArtifactInput = z.infer<typeof artifactInputSchema>;
+
+/** True when ingesting this artifact reads a file on the asking machine. */
+export function readsPath(input: ArtifactInput | null | undefined) {
+  if (input?.kind === "image") return Boolean(input.path);
+  if (input?.kind === "video") return Boolean(input.path) || Boolean(input.poster && !isPreviewUrl(input.poster));
+  return false;
+}
 
 function hasScriptUrl(text: string) {
   if (!/[:&]/.test(text)) return false;
@@ -191,8 +247,39 @@ function address(content: Buffer | string, mime: string) {
 }
 
 type AssetRow = { sha256: string; mime_type: ImageMime; size_bytes: number };
+type VideoRow = { sha256: string; mime_type: VideoMime; size_bytes: number };
+type ArtifactOptions = { freeBytes?: (dir: string) => Promise<number> };
 
-export function createArtifacts(bb: BbPluginApi, db: Database.Database) {
+async function volumeFree(dir: string) {
+  const stats = await statfs(dir);
+  return stats.bavail * stats.bsize;
+}
+
+async function sha256File(path: string) {
+  const digest = createHash("sha256");
+  for await (const chunk of createReadStream(path, { highWaterMark: 1024 * 1024 })) digest.update(chunk as Buffer);
+  return digest.digest("hex");
+}
+
+async function readHead(path: string) {
+  // Never block on a FIFO or device. Only a regular, nonempty file up to 4 GiB is a film.
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || !info.size) throw new Error("Supply a nonempty video file.");
+    if (info.size > MAX_VIDEO) throw new Error("Videos are limited to 4 GiB.");
+    const head = Buffer.alloc(64);
+    const { bytesRead } = await file.read(head, 0, head.length, 0);
+    const mime = sniffVideo(head.subarray(0, bytesRead));
+    if (!mime) throw new Error("Supply an MP4, MOV or WebM video.");
+    return { mime, size: info.size };
+  } finally {
+    await file.close();
+  }
+}
+
+export function createArtifacts(bb: BbPluginApi, db: Database.Database, options: ArtifactOptions = {}) {
+  const freeBytes = options.freeBytes ?? volumeFree;
   // db.name points to <dataDir>/plugins/<id>/data.db, or the SDK test host's
   // isolated database. Never infer a user's BB home from the process environment.
   const assets = join(dirname(db.name), "assets");
@@ -204,13 +291,21 @@ export function createArtifacts(bb: BbPluginApi, db: Database.Database) {
     "SELECT content_text FROM artifacts WHERE id = ? AND mime_type = 'text/html' AND storage_kind = 'inline'");
   const getAsset = db.prepare<[string], AssetRow>(
     "SELECT sha256, mime_type, size_bytes FROM artifacts WHERE id = ? AND storage_kind = 'file'");
+  // Films use their own storage kind, so the image route never reads one whole into memory.
+  const getVideo = db.prepare<[string], VideoRow>(
+    "SELECT sha256, mime_type, size_bytes FROM artifacts WHERE id = ? AND storage_kind = 'video'");
   const filename = (sha: string, mime: ImageMime) => join(assets, `${sha}.${extensions[mime]}`);
+  const videoFile = (sha: string, mime: VideoMime) => join(assets, `${sha}.${videoTypes[mime]}`);
+
+  async function assetDirectory() {
+    await mkdir(assets, { recursive: true, mode: 0o700 });
+    if (!(await lstat(assets)).isDirectory()) throw new Error("Invalid asset directory.");
+  }
 
   async function saveImage(bytes: Buffer, mime: ImageMime) {
     const { id, sha } = address(bytes, mime);
     const dest = filename(sha, mime);
-    await mkdir(assets, { recursive: true, mode: 0o700 });
-    if (!(await lstat(assets)).isDirectory()) throw new Error("Invalid asset directory.");
+    await assetDirectory();
     const existing = getAsset.get(id);
     if (!existing || !await loadAsset(existing).catch(() => null)) {
       // A reader sees a complete file even when two requests upload it together.
@@ -225,6 +320,60 @@ export function createArtifacts(bb: BbPluginApi, db: Database.Database) {
       insert.run(id, sha, mime, "file", null, dest, bytes.length, Date.now());
     }
     return { artifactId: id, assetUrl: `${route}/asset?id=${id}` };
+  }
+
+  // The card plays the file as it was when the card was sent. On APFS the clone
+  // shares the original's blocks, so a 400 MB film writes no new data.
+  async function saveVideo(path: string, location: Location) {
+    if (!posix.isAbsolute(path)) throw new Error("Use an absolute video path.");
+    // BB's server reads the path itself, and the SDK has no ranged read on another host.
+    const server = await bb.sdk.system.config().then(c => c.primaryHostId, () => null);
+    if (!server || location.hostId !== server) throw new Error(ANOTHER_MACHINE);
+    const { size } = await readHead(path);
+    await assetDirectory();
+    if (await freeBytes(assets) - size < FREE_FLOOR) {
+      throw new Error("Copying this video would leave less than 20 GiB free on BB's disk. Pass a url instead.");
+    }
+    const tmp = join(assets, `.${randomUUID()}`);
+    try {
+      await copyFile(path, tmp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      await chmod(tmp, 0o600);
+      // Check and hash the copy, not the original, which can change after this point.
+      const { mime, size: copied } = await readHead(tmp);
+      const sha = await sha256File(tmp);
+      const id = `vid_${hash(mime + ":" + sha).slice(0, 60)}`;
+      const existing = getVideo.get(id);
+      const kept = existing ? await openVideo(existing).catch(() => null) : null;
+      await kept?.close();
+      if (kept) await unlink(tmp);
+      else {
+        await rename(tmp, videoFile(sha, mime));
+        insert.run(id, sha, mime, "video", null, videoFile(sha, mime), copied, Date.now());
+      }
+      return { artifactId: id, url: `${route}/video?id=${id}` };
+    } catch (error) {
+      await unlink(tmp).catch(() => {});
+      throw error;
+    }
+  }
+
+  async function posterFor(poster: string, location: Location) {
+    if (isPreviewUrl(poster)) return poster;
+    if (!isAbsolute(poster)) throw new Error("Use an absolute poster image path.");
+    const { bytes, mime } = await readImage({ path: poster }, location, bb);
+    return (await saveImage(bytes, mime)).assetUrl;
+  }
+
+  async function openVideo(row: VideoRow) {
+    if (!Object.hasOwn(videoTypes, row.mime_type) || !/^[a-f0-9]{64}$/.test(row.sha256)
+      || !(row.size_bytes > 0) || row.size_bytes > MAX_VIDEO || !(await lstat(assets)).isDirectory()) return null;
+    // Rebuild the path from the digest and check its size. Never re-hash a film per request.
+    const file = await open(videoFile(row.sha256, row.mime_type),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = await file.stat().catch(() => null);
+    if (stat?.isFile() && stat.size === row.size_bytes) return file;
+    await file.close();
+    return null;
   }
 
   async function ingest(input: unknown, location: Location = {}): Promise<VisualArtifact> {
@@ -247,6 +396,17 @@ export function createArtifacts(bb: BbPluginApi, db: Database.Database) {
       }
       const { bytes, mime } = await readImage(value, location, bb);
       return visualArtifactSchema.parse({ ...value, ...await saveImage(bytes, mime) });
+    }
+    if (value.kind === "video") {
+      const { path, url, poster, posterUrl: givenPoster, ...rest } = value;
+      let source: { artifactId?: string; url: string };
+      if (url) {
+        const prefix = `${route}/video?id=`;
+        const id = url.startsWith(prefix) ? url.slice(prefix.length) : null;
+        source = { ...(id && getVideo.get(id) ? { artifactId: id } : {}), url };
+      } else source = await saveVideo(path!, location);
+      const posterUrl = givenPoster ?? (poster ? await posterFor(poster, location) : undefined);
+      return visualArtifactSchema.parse({ ...rest, ...source, ...(posterUrl ? { posterUrl } : {}) });
     }
     return value;
   }
@@ -289,6 +449,31 @@ export function createArtifacts(bb: BbPluginApi, db: Database.Database) {
         "Cache-Control": "public, max-age=31536000, immutable",
         ...(row.mime_type === "image/svg+xml" ? { "Content-Security-Policy": "default-src 'none'" } : {}),
       } });
+    }, { auth: "local" });
+    // Streams one byte range at a time, so a 400 MB film never sits in memory.
+    bb.http.route("GET", "/video", async (c) => {
+      const row = getVideo.get(c.req.query("id") ?? "");
+      const file = row ? await openVideo(row).catch(() => null) : null;
+      if (!row || !file) return c.notFound();
+      const size = row.size_bytes;
+      const range = byteRange(c.req.header("range"), size);
+      if (!range) {
+        await file.close();
+        return new Response(null, { status: 416, headers: { "Accept-Ranges": "bytes", "Content-Range": `bytes */${size}` } });
+      }
+      const { start, end } = range === "all" ? { start: 0, end: size - 1 } : range;
+      const stream = file.createReadStream({ start, end, highWaterMark: 256 * 1024 });
+      return new Response(Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>, {
+        status: range === "all" ? 200 : 206,
+        headers: {
+          "Content-Type": row.mime_type,
+          "Content-Length": String(end - start + 1),
+          "Accept-Ranges": "bytes",
+          ...(range === "all" ? {} : { "Content-Range": `bytes ${start}-${end}/${size}` }),
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, max-age=31536000, immutable",
+        },
+      });
     }, { auth: "local" });
   }
 

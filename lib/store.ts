@@ -212,7 +212,8 @@ function sourceFields(input: CreateDecisionInput) {
     refuse("Each option needs a distinct ID.");
   if (input.fallbackOptionId != null) findOption({ options }, input.fallbackOptionId);
   const previews = options.map(({ id, key, label, recommended, preview }) => ({
-    id, key, label, recommended, thumbnailUrl: preview?.kind === "image" ? preview.assetUrl : null,
+    id, key, label, recommended,
+    thumbnailUrl: preview?.kind === "image" ? preview.assetUrl : preview?.kind === "video" ? preview.posterUrl ?? null : null,
   }));
   return {
     project_id: input.projectId, project_name: input.projectName, thread_id: input.threadId ?? null,
@@ -542,6 +543,20 @@ export class DecisionStore implements HealthDecisionSource {
       return {
         fields: { status: "decided", selected_option_id: choice?.id ?? null, unread: 0, decided_at: now },
         actor: "system", type: "decided", summary: message, payload: { optionId: choice?.id ?? null },
+      };
+    }).decision;
+  }
+
+  // The asking agent takes its card back. The card closes with no option chosen,
+  // like a form dismissed in its thread, and the reason is kept as its own event.
+  markWithdrawn(id: string, reason: string) {
+    return this.change(id, (d, now) => {
+      if (!isActive(d)) refuse("Only an open decision can be withdrawn.", "conflict");
+      const text = reason.trim();
+      if (!text) refuse("Give a reason for withdrawing.");
+      return {
+        fields: { status: "decided", selected_option_id: null, unread: 0, decided_at: now },
+        actor: "agent", type: "withdrawn", summary: `Withdrawn: ${text}`, payload: { reason: text },
       };
     }).decision;
   }

@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
-import { readdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { createArtifacts } from "../lib/artifacts";
+import { byteRange, createArtifacts, sniffVideo } from "../lib/artifacts";
 import { decisionDetailSchema, decisionOptionSchema } from "../lib/contract";
 import { cleanAnchor, DecisionStore, mergeAnchors, MIGRATIONS, type CreateDecisionInput } from "../lib/store";
 
@@ -42,6 +44,7 @@ describe("artifact ingestion and exact-match HTTP routes", () => {
     expect(harness.registrations.httpRoutes).toMatchObject([
       { method: "GET", path: "/preview", auth: "local" },
       { method: "GET", path: "/asset", auth: "local" },
+      { method: "GET", path: "/video", auth: "local" },
     ]);
     const res = await harness.fetchHttp("GET", result.previewUrl!.slice(route.length));
     expect(res.status).toBe(200);
@@ -174,6 +177,175 @@ describe("artifact ingestion and exact-match HTTP routes", () => {
       { kind: "html", html: "<meta ".repeat(30_000) },
     ]) await expect(ingest(invalid)).rejects.toThrow();
     expect(db.prepare("SELECT count(*) FROM artifacts").pluck().get()).toBe(0);
+  });
+});
+
+// A real one-second H.264/AAC MP4 (7.8 KB), made with:
+// ffmpeg -f lavfi -i testsrc=size=64x36:rate=10:duration=1 -f lavfi -i sine=frequency=440:duration=1
+//   -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 32k -movflags +faststart -shortest one-second.mp4
+const film = fileURLToPath(new URL("./fixtures/one-second.mp4", import.meta.url));
+const GiB = 1024 ** 3;
+
+function videoHost({ free = 50 * GiB, server = "server" as string | null } = {}) {
+  const { bb, harness } = createFakePluginHost({ pluginId: "agent-loop" });
+  onTestFinished(() => harness.dispose());
+  harness.sdk.stub("system.config", async () => ({ primaryHostId: server }) as never);
+  const db = bb.storage.database();
+  bb.storage.migrate(db, [...MIGRATIONS]);
+  const freeBytes = vi.fn(async () => free);
+  const artifacts = createArtifacts(bb, db, { freeBytes });
+  artifacts.registerRoutes();
+  const folder = join(dirname(db.name), "assets");
+  const stored = () => readdir(folder).catch(() => [] as string[]);
+  return { db, harness, ingest: artifacts.ingest, freeBytes, folder, stored };
+}
+
+async function scratchFilm() {
+  const dir = await mkdtemp(join(tmpdir(), "al-video-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "film.mp4");
+  await copyFile(film, path);
+  return { dir, path, bytes: await readFile(film) };
+}
+
+describe("video artifacts", () => {
+  it("copies a real MP4 once by content address and keeps playing the copy that was sent", async () => {
+    const { db, harness, ingest, freeBytes, stored } = videoHost();
+    const { path, bytes } = await scratchFilm();
+    const sha = createHash("sha256").update(bytes).digest("hex");
+    const sent = await ingest({ kind: "video", path, title: "Lighthouse", caption: "Final cut" }, { hostId: "server" });
+    if (sent.kind !== "video") throw new Error("Missing video");
+    expect(sent).toEqual({
+      kind: "video", title: "Lighthouse", caption: "Final cut",
+      artifactId: expect.stringMatching(/^vid_[a-f0-9]{60}$/), url: `${route}/video?id=${sent.artifactId}`,
+    });
+    expect(await stored()).toEqual([`${sha}.mp4`]);
+    expect(db.prepare("SELECT storage_kind, mime_type, sha256, size_bytes FROM artifacts").all())
+      .toEqual([{ storage_kind: "video", mime_type: "video/mp4", sha256: sha, size_bytes: bytes.length }]);
+    expect(freeBytes).toHaveBeenCalledOnce();
+    // The same film again, or the stored card read back, adds no second copy.
+    expect(await ingest({ kind: "video", path }, { hostId: "server" })).toMatchObject({ artifactId: sent.artifactId, url: sent.url });
+    expect(await ingest(sent)).toEqual(sent);
+    expect(await stored()).toEqual([`${sha}.mp4`]);
+    // The original changes after the card is sent. The card still plays what was sent.
+    await writeFile(path, Buffer.alloc(bytes.length));
+    const res = await harness.fetchHttp("GET", sent.url.slice(route.length));
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(bytes);
+    // A film never goes through the SDK's whole-file read.
+    expect(harness.sdk.callsTo("files.read")).toHaveLength(0);
+  });
+
+  it("serves the whole film, one byte range, or 416 with the same local auth as images", async () => {
+    const { harness, ingest } = videoHost();
+    const { path, bytes } = await scratchFilm();
+    const sent = await ingest({ kind: "video", path }, { hostId: "server" });
+    if (sent.kind !== "video") throw new Error("Missing video");
+    const size = bytes.length;
+    expect(harness.registrations.httpRoutes).toContainEqual(expect.objectContaining({ method: "GET", path: "/video", auth: "local" }));
+    const get = (range?: string) => harness.fetchHttp("GET", sent.url.slice(route.length),
+      range === undefined ? undefined : { headers: { Range: range } });
+
+    const whole = await get();
+    expect(whole.status).toBe(200);
+    const named = ["content-type", "content-length", "accept-ranges", "x-content-type-options", "cache-control"];
+    expect(Object.fromEntries(named.map(name => [name, whole.headers.get(name)]))).toEqual({
+      "content-type": "video/mp4", "content-length": String(size), "accept-ranges": "bytes",
+      "x-content-type-options": "nosniff", "cache-control": "private, max-age=31536000, immutable",
+    });
+    expect(whole.headers.get("content-range")).toBeNull();
+    expect(Buffer.from(await whole.arrayBuffer())).toEqual(bytes);
+
+    for (const [range, start, end] of [
+      ["bytes=0-99", 0, 99], ["bytes=100-", 100, size - 1], ["bytes=-16", size - 16, size - 1],
+      [`bytes=${size - 10}-999999999`, size - 10, size - 1], [`bytes=-${size + 50}`, 0, size - 1],
+    ] as const) {
+      const part = await get(range);
+      expect(part.status, range).toBe(206);
+      expect(part.headers.get("content-range"), range).toBe(`bytes ${start}-${end}/${size}`);
+      expect(part.headers.get("content-length"), range).toBe(String(end - start + 1));
+      expect(part.headers.get("accept-ranges")).toBe("bytes");
+      expect(Buffer.from(await part.arrayBuffer()), range).toEqual(bytes.subarray(start, end + 1));
+    }
+    for (const range of [`bytes=${size}-`, "bytes=9-3", "bytes=-0", "bytes=abc", "bytes=-"]) {
+      const refused = await get(range);
+      expect(refused.status, range).toBe(416);
+      expect(refused.headers.get("content-range"), range).toBe(`bytes */${size}`);
+      expect(refused.headers.get("accept-ranges"), range).toBe("bytes");
+    }
+    // Another unit, or several ranges at once, gets the whole film, as RFC 9110 allows.
+    for (const range of ["items=0-1", "bytes=0-1,4-5"]) {
+      const ignored = await get(range);
+      expect(ignored.status, range).toBe(200);
+      expect(Buffer.from(await ignored.arrayBuffer()), range).toEqual(bytes);
+    }
+    // A film is never served as an image, nor an image as a film, nor an unknown ID.
+    const picture = await ingest({ kind: "image", alt: "Cover", dataUri: uri("image/png", png) });
+    if (picture.kind !== "image") throw new Error("Missing image");
+    expect((await harness.fetchHttp("GET", `/asset?id=${sent.artifactId}`)).status).toBe(404);
+    expect((await harness.fetchHttp("GET", `/video?id=${picture.artifactId}`)).status).toBe(404);
+    expect((await harness.fetchHttp("GET", "/video?id=vid_missing")).status).toBe(404);
+  });
+
+  it("refuses non-videos, relative paths, another machine and a low disk before writing anything", async () => {
+    const { db, ingest, stored } = videoHost();
+    const { dir, path } = await scratchFilm();
+    const picture = join(dir, "cover.png");
+    const notes = join(dir, "notes.txt");
+    await writeFile(picture, png);
+    await writeFile(notes, "ftyp is not at offset four in this file");
+    await expect(ingest({ kind: "video", path: "film.mp4" }, { hostId: "server" })).rejects.toThrow(/absolute video path/);
+    await expect(ingest({ kind: "video", path: picture }, { hostId: "server" })).rejects.toThrow(/MP4, MOV or WebM/);
+    await expect(ingest({ kind: "video", path: notes }, { hostId: "server" })).rejects.toThrow(/MP4, MOV or WebM/);
+    await expect(ingest({ kind: "video", path: dir }, { hostId: "server" })).rejects.toThrow(/nonempty video file/);
+    await expect(ingest({ kind: "video", path }, { hostId: "laptop" })).rejects.toThrow(/another machine.*url/);
+    await expect(ingest({ kind: "video", path })).rejects.toThrow(/another machine/);
+    for (const invalid of [
+      { kind: "video", path, url: "https://example.org/film.mp4" }, { kind: "video" },
+      { kind: "video", url: "file:///film.mp4" }, { kind: "video", url: "/api/v1/plugins/../film" },
+      { kind: "video", url: "https://example.org/film.mp4", poster: "https://example.org/a.png", posterUrl: "https://example.org/b.png" },
+    ]) await expect(ingest(invalid)).rejects.toThrow();
+    expect(await stored()).toEqual([]);
+    expect(db.prepare("SELECT count(*) FROM artifacts").pluck().get()).toBe(0);
+
+    const elsewhere = videoHost({ server: null });
+    await expect(elsewhere.ingest({ kind: "video", path }, { hostId: "server" })).rejects.toThrow(/another machine/);
+    const full = videoHost({ free: 20 * GiB });
+    await expect(full.ingest({ kind: "video", path }, { hostId: "server" })).rejects.toThrow(/20 GiB/);
+    expect(await full.stored()).toEqual([]);
+  });
+
+  it("plays a URL where it is and stores a poster path through the image route", async () => {
+    const { db, harness, ingest } = videoHost();
+    harness.sdk.stub("files.read", async () => ({
+      content: png.toString("base64"), contentEncoding: "base64", mimeType: "image/png",
+      sizeBytes: png.length, path: "/work/poster.png", sha256: createHash("sha256").update(png).digest("hex"),
+    }));
+    const remote = await ingest({ kind: "video", url: "https://example.org/film.mp4", poster: "/work/poster.png" },
+      { hostId: "laptop" });
+    if (remote.kind !== "video") throw new Error("Missing video");
+    expect(remote).toEqual({ kind: "video", url: "https://example.org/film.mp4",
+      posterUrl: expect.stringMatching(/^\/api\/v1\/plugins\/agent-loop\/http\/asset\?id=art_/) });
+    expect(harness.sdk.callsTo("files.read")).toEqual([[{ hostId: "laptop", path: "/work/poster.png" }]]);
+    expect(harness.sdk.callsTo("system.config")).toHaveLength(0);
+    expect(db.prepare("SELECT storage_kind FROM artifacts").pluck().all()).toEqual(["file"]);
+    await expect(ingest({ kind: "video", url: "https://example.org/film.mp4", poster: "poster.png" }, { hostId: "laptop" }))
+      .rejects.toThrow(/absolute poster/);
+  });
+
+  it("knows a film from its first bytes and parses one byte range", () => {
+    const box = (brand: string) => Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftyp" + brand + "\0\0\0\0isom", "latin1")]);
+    const ebml = (doc: string) => Buffer.concat([Buffer.from("1a45dfa3a3428681", "hex"), Buffer.from("4282" + "88", "hex"), Buffer.from(doc, "latin1")]);
+    expect(sniffVideo(box("isom"))).toBe("video/mp4");
+    expect(sniffVideo(box("mp42"))).toBe("video/mp4");
+    expect(sniffVideo(box("qt  "))).toBe("video/quicktime");
+    expect(sniffVideo(ebml("webm"))).toBe("video/webm");
+    for (const other of [box("heic"), box("avif"), box("M4A "), ebml("matroska"), png, Buffer.from("ftyp"), Buffer.alloc(0)])
+      expect(sniffVideo(other)).toBeNull();
+    expect(byteRange(undefined, 10)).toBe("all");
+    expect(byteRange("bytes=2-4", 10)).toEqual({ start: 2, end: 4 });
+    expect(byteRange("Bytes = 2-", 10)).toEqual({ start: 2, end: 9 });
+    expect(byteRange("bytes=0-0", 1)).toEqual({ start: 0, end: 0 });
+    expect(byteRange("bytes=0-", 0)).toBeNull();
   });
 });
 

@@ -13,6 +13,12 @@ export function defaultOption(d: DecisionDetail) {
   return d.options.find(o => o.recommended)?.id ?? d.options[0]?.id ?? null;
 }
 
+// A Compare tile is one big pick button. A film never goes in one: the card
+// plays it on the stage instead, where pressing play or seeking picks nothing.
+export function showsVideo(d: DecisionDetail) {
+  return [d.visualArtifact, d.agentUpdateArtifact, ...d.options.map(o => o.preview)].some(a => a?.kind === "video");
+}
+
 export function visibleArtifact(d: DecisionDetail, option?: DecisionOption) {
   if (d.agentUpdateArtifact && (option?.id ?? null) === d.agentChosenOptionId) return d.agentUpdateArtifact;
   return option?.preview ?? d.visualArtifact;
@@ -55,7 +61,7 @@ type OptionProps = {
 export const Options = memo(function Options({
   decision: d, title, selected, select, inspect, split, instantCompare = false, oneClickStage = false, onQuickPick,
 }: OptionProps) {
-  const compare = !split && d.variant === "compare" && d.options.length > 1 && d.options.length <= 3;
+  const compare = !split && d.variant === "compare" && d.options.length > 1 && d.options.length <= 3 && !showsVideo(d);
   const ship = d.variant === "ship" && d.options.length <= 1;
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const described = (instantCompare && hoveredId && d.options.find(o => o.id === hoveredId)) || selected;

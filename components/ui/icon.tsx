@@ -30,6 +30,7 @@ const glyphs: Record<IconName, ReactElement> = {
   Heart: <path d="M12 21 3.8 13a5.8 5.8 0 0 1 8.2-8 5.8 5.8 0 0 1 8.2 8Z" />,
   Star: <path d="m12 2 3.1 6.4 7 1-5 4.9 1.2 7-6.3-3.4-6.3 3.4 1.2-7-5-4.9 7-1z" />,
   Video: <><rect x="2" y="5" width="14" height="14" rx="2" /><path d="m16 10 6-4v12l-6-4" /></>,
+  Play: <path d="M7 4.5v15l12.5-7.5z" />,
   Globe: <><circle cx="12" cy="12" r="10" /><ellipse cx="12" cy="12" rx="4" ry="10" /><path d="M2 12h20" /></>,
   PanelTop: <><rect x="2" y="3" width="20" height="18" rx="2" /><path d="M2 9h20" /></>,
   ArrowLeft: <path d="M20 12H4m7-7-7 7 7 7" />,
