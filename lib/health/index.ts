@@ -18,7 +18,7 @@ export interface HealthDecisionSnapshot {
   sourceKind: string;
   sourceRef: string | null;
   urgency: "normal" | "urgent";
-  status: "open" | "in_progress" | "decided" | "expired" | "reversed";
+  status: "open" | "in_progress" | "decided" | "expired" | "reversed" | "withdrawn";
   agentChosenOptionId: string | null;
   agentCustomChoiceLabel: string | null;
   createdAt: number;

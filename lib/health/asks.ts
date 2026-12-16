@@ -55,7 +55,7 @@ export function collectAsks(group: FunctionGroup, now: number): Ask[] {
   const closed = new Set<string>();
   const seats = new Map(group.seats.map(s => [s.threadId, s]));
   for (const d of group.decisions) {
-    if (d.status === "decided" || d.status === "reversed") {
+    if (d.status === "decided" || d.status === "reversed" || d.status === "withdrawn") {
       if (d.sourceRef) closed.add(d.sourceRef);
       continue;
     }

@@ -1145,3 +1145,43 @@ describe("unmeasured jobs and persisted mirrors", () => {
     expect(score(p).openDecisionsCount).toBe(2);
   });
 });
+
+describe("withdrawn decisions in health", () => {
+  it("excludes withdrawn decisions from penalizing Company Health", async () => {
+    const { engine } = setup([{ id: "proj_withdrawn", threads: 1 }], undefined);
+    
+    // We insert a withdrawn decision through the explicit listDecisionsForHealth override or just directly modifying the mock
+    const p = project("proj_withdrawn", [], { decisions: [
+      decision("dec_withdrawn", {
+        projectId: "proj_withdrawn",
+        threadId: "thr_w",
+        memberAddress: null,
+        functionName: null,
+        sourceKind: "native_async",
+        sourceRef: null,
+        urgency: "normal",
+        status: "withdrawn",
+        agentChosenOptionId: null,
+        agentCustomChoiceLabel: null,
+        createdAt: now - 24 * 3600 * 1000 * 5, // 5 days old
+        decidedAt: null,
+        expiredAt: null,
+        updatedAt: now,
+      })
+    ]});
+    
+    // Add a valid thread activity so score is not null
+    p.threads.push(thread("thr_w", { updatedAt: now }));
+
+    const result = score(p);
+    
+    // A withdrawn decision does not penalize health, so score is 100, openDecisionsCount is 0,
+    // and expiredDecisionsCount is 0.
+    expect(result.openDecisionsCount).toBe(0);
+    expect(result.expiredDecisionsCount).toBe(0);
+    expect(result.score).toBe(100);
+    // Since it's the only one and it's withdrawn, median response time is null
+    expect(result.fastPickPct).toBeNull();
+    expect(result.medianResponseMs).toBeNull();
+  });
+});

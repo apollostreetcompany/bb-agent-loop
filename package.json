@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-agent-loop",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Compare agent decisions visually in one-click Loop or Inbox, jump to thread context, reverse expired picks, and check project health.",
   "license": "MIT",
   "author": {
