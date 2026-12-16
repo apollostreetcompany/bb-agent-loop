@@ -25,21 +25,22 @@ function Picture({ image, thumbnail }: { image: Extract<VisualArtifact, { kind: 
 const keepToPlayer = (event: SyntheticEvent) => event.stopPropagation();
 
 function Film({ video, thumbnail }: { video: Extract<VisualArtifact, { kind: "video" }>; thumbnail: boolean }) {
+  const [failed, fail] = useState(false);
   const poster = video.posterUrl && imageSource(video.posterUrl) ? video.posterUrl : undefined;
   const label = video.title || video.caption || "Video";
   if (thumbnail) {
     return <div className="al-video-thumb" data-testid="video-thumbnail">
-      {poster && <img alt="" src={poster} decoding="async" loading="lazy" referrerPolicy="no-referrer" />}
+      {poster && <img alt="" src={poster} decoding="async" loading="lazy" referrerPolicy="no-referrer" onError={() => fail(true)} />}
       <span className="al-video-mark" role="img" aria-label={label}><Icon name="Play" className="al-icon" /></span>
     </div>;
   }
-  if (!safePreviewUrl(video.url)) {
-    return <div className="al-preview-missing"><Icon name="Video" className="al-icon" />{label}</div>;
+  if (failed || !safePreviewUrl(video.url)) {
+    return <div className="al-preview-missing"><Icon name="Video" className="al-icon" />Video unavailable</div>;
   }
   return <figure className="al-video" onClick={keepToPlayer} onPointerDown={keepToPlayer} onPointerUp={keepToPlayer}
     onKeyDown={keepToPlayer} onDoubleClick={keepToPlayer}>
     <video className="al-video-player" src={video.url} poster={poster} aria-label={label}
-      controls playsInline preload="metadata" />
+      controls playsInline preload="metadata" onError={() => fail(true)} />
     {video.caption && <figcaption>{video.caption}</figcaption>}
   </figure>;
 }

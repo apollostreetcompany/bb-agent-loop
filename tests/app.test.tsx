@@ -142,13 +142,13 @@ function host(records: DecisionDetail[], extras: Handlers = {}): Driver {
     counts: () => ({
       needsYou: tally("open"), urgent: records.filter(d => d.status === "open" && d.urgency === "urgent").length,
       inProgress: tally("in_progress"), expired: tally("expired"), expiredNeedsReview: tally("expired"),
-      decided: tally("decided") + tally("reversed"), expiringSoon: 0, byProject: countsBy("projectId"), byThread: countsBy("threadId"),
+      decided: tally("decided") + tally("reversed"), withdrawn: tally("withdrawn"), expiringSoon: 0, byProject: countsBy("projectId"), byThread: countsBy("threadId"),
     }),
     listDecisions({ tab, projectId, threadId, search, expiredOnly, limit = 100, offset = 0 }) {
       const rows = records.filter(d => (!projectId || d.projectId === projectId) && (!threadId || d.threadId === threadId) &&
         (!search || d.subject.toLowerCase().includes(search.toLowerCase())) && (!expiredOnly || d.status === "expired") &&
         (tab === "all" || (tab === "in_progress" ? d.status === "in_progress" :
-          tab === "expired_decided" ? ["expired", "decided", "reversed"].includes(d.status) : d.status === "open")));
+          tab === "expired_decided" ? ["expired", "decided", "reversed", "withdrawn"].includes(d.status) : d.status === "open")));
       return { items: rows.slice(offset, offset + limit).map(d => decisionSummarySchema.parse(d)), total: rows.length };
     },
     getDecision: ({ id }) => ({ decision: find(id) }),
@@ -241,7 +241,7 @@ describe("BB registration and navigation", () => {
   it("keeps the command bridge bound even when the dock is hidden and releases it on unload", async () => {
     window.history.replaceState({}, "", "/plugins/loop-test/decisions/triage");
     const slot = renderSlot(overlay, {}, host([compare]));
-    const ctx = { threadId: null, projectId: null, experimental_panel: experimental_makePanelController() };
+    const ctx = { threadId: null, projectId: null, experimental_panel: experimental_makePanelController() } as any;
     await waitFor(() => expect(calls(slot, "counts")).toHaveLength(1));
     expect(slot.queryByTestId("loop-dock")).toBeNull();
     for (const cmd of commands.slice(0, 3)) await cmd.run(ctx);
@@ -1108,6 +1108,28 @@ describe("Expired decisions and human reversal", () => {
       expect.objectContaining({ id: d.id, reversedToOptionId: "choice-1", message: "" }),
     ]));
   });
+  it("treats withdrawn cards as terminal with a crisp banner, no reversal actions, and hides Send comments in Inspect", async () => {
+    const w = decision({ id: "withdrawn", status: "withdrawn", withdrawnAt: now - 1000, withdrawnReason: "Withdrawn via CLI" });
+    
+    const inbox = mount("inbox", [w]);
+    fireEvent.click(await screen.findByRole("tab", { name: /Expired & Decided/ }));
+    const row = await inbox.findByRole("listitem");
+    expect(row.querySelector(".al-row-status")?.textContent).toBe("Withdrawn");
+    inbox.lifecycle.unmount();
+
+    const slot = mount("inbox/withdrawn", [w]);
+
+    const card = await slot.findByTestId("loop-card");
+    const banner = await slot.findByTestId("withdrawn-banner");
+    expect(banner.textContent).toContain("Withdrawn by cover-design");
+    expect(banner.textContent).toContain("Withdrawn via CLI");
+
+    expect(slot.queryByTestId("reversal-cta")).toBeNull();
+    expect(slot.queryByText("Pick another option above to reverse")).toBeNull();
+
+    fireEvent.click(slot.getByTestId("option-B"));
+    expect(slot.queryByTestId("reversal-cta")).toBeNull();
+  });
 });
 
 describe("Global dock", () => {
@@ -1223,6 +1245,20 @@ describe("Global dock", () => {
     expect(await slot.findByRole("button", { name: compare.subject })).toBeTruthy();
     expect(slot.getByTestId("loop-dock").querySelectorAll("iframe").length).toBeLessThanOrEqual(4);
   });
+  it("honors keepsOwnArtifact for video/image cards with text options in the dock Miniature", async () => {
+    const textOption = { key: "A", id: "t", label: "Take", summary: "A", notes: null, recommended: true, votes: 0, preview: { kind: "markdown" as const, title: "Take", markdown: "Text" } };
+    const pic = { ...ship, id: "pic", subject: "Picture", visualArtifact: { kind: "image" as const, assetUrl: posterUrl, alt: "alt" }, options: [textOption], optionPreviews: [{ id: textOption.id, key: textOption.key, label: textOption.label, recommended: textOption.recommended, thumbnailUrl: null }] };
+    const vid = { ...ship, id: "vid", subject: "Video", visualArtifact: { kind: "video" as const, url: filmUrl, posterUrl }, options: [textOption], optionPreviews: [{ id: textOption.id, key: textOption.key, label: textOption.label, recommended: textOption.recommended, thumbnailUrl: null }] };
+    const slot = renderSlot(overlay, {}, host([pic, vid], {
+      getDecisionsByIds: () => ({ pic, vid }),
+    }));
+    await slot.findByTestId("loop-dock");
+    const picButton = await slot.findByRole("button", { name: "Picture" });
+    expect(picButton.querySelector("img")?.getAttribute("src")).toBe(posterUrl);
+    const vidButton = await slot.findByRole("button", { name: "Video" });
+    expect(vidButton.querySelector(".al-video-mark")).toBeTruthy();
+    slot.lifecycle.unmount();
+  });
 });
 
 describe("Blocking question", () => {
@@ -1235,6 +1271,7 @@ describe("Blocking question", () => {
     let choice: ((index: number) => boolean) | undefined;
     let action: ((key: sdk.ExperimentalQuestionFormAction) => boolean) | undefined;
     vi.mocked(sdk.experimental_useQuestionFormHost).mockReturnValue({
+      density: "compact", promptShownAbove: null,
       shortcuts: new Map(), actionShortcuts: new Map(),
       registerChoiceHandler(fn) { choice = fn; return () => { choice = undefined; }; },
       registerActionHandler(fn) { action = fn; return () => { action = undefined; }; },
@@ -1288,6 +1325,7 @@ describe("Blocking question", () => {
     let choice: ((index: number) => boolean) | undefined;
     let action: ((key: sdk.ExperimentalQuestionFormAction) => boolean) | undefined;
     vi.mocked(sdk.experimental_useQuestionFormHost).mockReturnValue({
+      density: "compact", promptShownAbove: null,
       shortcuts: new Map(), actionShortcuts: new Map(),
       registerChoiceHandler(fn) { choice = fn; return () => { choice = undefined; }; },
       registerActionHandler(fn) { action = fn; return () => { action = undefined; }; },
@@ -1539,6 +1577,14 @@ describe("Video cards", () => {
     expect(view.getByRole("img", { name: "Lighthouse" })).toBeTruthy();
     expect(view.container.querySelector("video")).toBeNull();
   });
+  it("shows a clean fallback when video fails to load or play", () => {
+    const view = render(<Artifact artifact={film.visualArtifact} title="Lighthouse" cacheKey="film" />);
+    expect(view.queryByText("Video unavailable")).toBeNull();
+    fireEvent.error(view.getByLabelText("Lighthouse"));
+    expect(view.getByText("Video unavailable")).toBeTruthy();
+    expect(view.container.querySelector(".al-icon")).toBeTruthy();
+    expect(view.queryByLabelText("Lighthouse")).toBeNull();
+  });
 });
 
 describe("Default Loop, pop-up triage, 1-click picking and anchors", () => {
@@ -1595,7 +1641,7 @@ describe("Default Loop, pop-up triage, 1-click picking and anchors", () => {
     expect(slot.queryByRole("button", { name: "Loop · 2" })).toBeTruthy();
 
     // Open via Mod+Shift+L command while on a non-plugin thread route.
-    const ctx = { threadId: "thread-1", projectId: "paper", experimental_panel: experimental_makePanelController() };
+    const ctx = { threadId: "thread-1", projectId: "paper", experimental_panel: experimental_makePanelController() } as any;
     await act(async () => commands[0].run(ctx));
     expect(await screen.findByTestId("loop-popup")).toBeTruthy();
     expect(slot.inspection.navigateCalls).toHaveLength(0);

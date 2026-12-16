@@ -9,7 +9,7 @@ export function currentChoice(d: DecisionDetail) {
 }
 
 export function defaultOption(d: DecisionDetail) {
-  if (d.status === "expired" || d.status === "decided" || d.status === "reversed") return currentChoice(d);
+  if (d.status === "expired" || d.status === "decided" || d.status === "reversed" || d.status === "withdrawn") return currentChoice(d);
   return d.options.find(o => o.recommended)?.id ?? d.options[0]?.id ?? null;
 }
 

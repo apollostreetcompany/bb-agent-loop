@@ -84,7 +84,7 @@ export type VisualArtifact = z.infer<typeof visualArtifactSchema>;
 // ---------------------------------------------------------------------------
 // Decisions, Options, Comment Pins, & Audit Events
 
-export const decisionStatusSchema = z.enum(["open", "in_progress", "decided", "expired", "reversed"]);
+export const decisionStatusSchema = z.enum(["open", "in_progress", "decided", "expired", "reversed", "withdrawn"]);
 export type DecisionStatus = z.infer<typeof decisionStatusSchema>;
 
 export const decisionTabSchema = z.enum(["needs_you", "in_progress", "expired_decided", "all"]);
@@ -237,6 +237,8 @@ export const decisionSummarySchema = z.object({
   commentPinCount: z.number().int().min(0),
   deliveryStatus: deliveryStatusSchema,
   expiresAt: z.number().nullable(),
+  withdrawnAt: z.number().nullable().default(null),
+  withdrawnReason: z.string().max(1000).nullable().default(null),
   decidedAt: z.number().nullable(),
   expiredAt: z.number().nullable(),
   createdAt: z.number(),
@@ -266,6 +268,7 @@ export const decisionCountsSchema = z.object({
   expired: z.number().int().min(0),
   expiredNeedsReview: z.number().int().min(0),
   decided: z.number().int().min(0),
+  withdrawn: z.number().int().min(0).default(0),
   byProject: z.record(z.string(), z.number().int().min(0)).default({}),
   byThread: z.record(z.string(), z.number().int().min(0)).default({}),
 });

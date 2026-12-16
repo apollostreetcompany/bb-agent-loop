@@ -29,6 +29,7 @@ type CliRpc = Pick<PluginRpcHandlers<RpcContract>,
 interface CliDependencies {
   request(input: unknown, ctx: PluginCliContext & { projectId: string }, opts?: RequestOptions): Promise<unknown>;
   withdraw(id: string, reason: string, by: WithdrawCaller): Promise<{ short_num: number }>;
+  gcUnusedAssets(dryRun?: boolean): Promise<{ deletedCount: number }>;
   rpc: CliRpc;
 }
 
@@ -155,7 +156,7 @@ function deliveryOutput(asJson: boolean, result: Delivery) {
   return output(asJson, result, prefix + line(toastMessage));
 }
 
-export function registerCli(bb: BbPluginApi, { request, withdraw, rpc }: CliDependencies) {
+export function registerCli(bb: BbPluginApi, { request, withdraw, gcUnusedAssets, rpc }: CliDependencies) {
   bb.cli.register(defineCli({
     name: "loop",
     summary: "Request, answer and reverse visual decisions. Check project health.",
@@ -325,8 +326,20 @@ export function registerCli(bb: BbPluginApi, { request, withdraw, rpc }: CliDepe
         },
         // Only the asker may withdraw, so the caller is the thread running this command, never a flag.
         run: ({ positionals: { id }, options: o }, ctx) => run("withdraw", async () => {
+          if (o.reason.length > 1000) throw new Error("Reason must be 1000 characters or fewer.");
           const result = await withdraw(id, o.reason, { projectId: ctx.projectId, threadId: ctx.threadId });
           return output(o.json, result, `#${result.short_num}  Withdrawn  ${line(o.reason)}`);
+        }),
+      }),
+      gc: cliCommand({
+        summary: "Garbage collect unused video/image assets",
+        options: {
+          "dry-run": { type: "boolean", description: "Report without deleting" },
+          json,
+        },
+        run: ({ options: o }) => run("gc", async () => {
+          const result = await gcUnusedAssets(o["dry-run"]);
+          return output(o.json, result, `Deleted ${result.deletedCount} unused assets.`);
         }),
       }),
       health: cliCommand({

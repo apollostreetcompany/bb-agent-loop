@@ -68,7 +68,7 @@ function matches(d: DecisionSummary, input: Filters) {
 
 function predictCounts(counts: DecisionCounts, before: DecisionCounts, d: DecisionSummary, status: DecisionStatus, at: number) {
   const bucket = (s: DecisionStatus) => s === "open" ? "needsYou" : s === "in_progress" ? "inProgress" :
-    s === "expired" ? "expired" : "decided";
+    s === "expired" ? "expired" : s === "withdrawn" ? "withdrawn" : "decided";
   const from = bucket(d.status);
   const to = bucket(status);
   if (from === to || !counts[from]) return counts;

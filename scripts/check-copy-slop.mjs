@@ -121,8 +121,7 @@ export function scanSource(file, source) {
 
 export function copyFiles() {
   return [
-    "app.tsx", "app.css",
-    ...["lib/agent-tools.ts", "lib/delivery.ts", "lib/contract.ts", "package.json", "README.md", "PLUGIN_OVERVIEW.md", "CONTRIBUTING.md"].filter(file => existsSync(file)),
+    ...["app.tsx", "app.css", "lib/agent-tools.ts", "lib/delivery.ts", "lib/contract.ts", "package.json", "README.md", "PLUGIN_OVERVIEW.md", "CONTRIBUTING.md"].filter(file => existsSync(file)),
     ...walk("components", /\.(?:ts|tsx|css)$/),
     ...walk("skills", /\.md$/),
   ].sort();

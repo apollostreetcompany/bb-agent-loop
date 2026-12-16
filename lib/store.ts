@@ -73,6 +73,76 @@ export const MIGRATIONS: readonly string[] = [
      fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL, delivery_json TEXT
    );`,
   `ALTER TABLE decisions ADD COLUMN anchor_json TEXT;`,
+  `CREATE TABLE _decisions_temp AS SELECT * FROM decisions;
+   CREATE TABLE _decision_events_temp AS SELECT * FROM decision_events;
+   CREATE TABLE _mutation_receipts_temp AS SELECT * FROM mutation_receipts;
+   DROP TABLE decision_events;
+   DROP TABLE mutation_receipts;
+   DROP TABLE decisions;
+   CREATE TABLE decisions (
+     id TEXT PRIMARY KEY, short_num INTEGER NOT NULL UNIQUE, version INTEGER NOT NULL DEFAULT 1,
+     project_id TEXT NOT NULL, project_name TEXT NOT NULL, thread_id TEXT, crew_name TEXT,
+     member_address TEXT, agent_name TEXT NOT NULL, provider_id TEXT, function_name TEXT,
+     source_kind TEXT NOT NULL, source_ref TEXT, variant TEXT NOT NULL, primary_action_verb TEXT,
+     subject TEXT NOT NULL, header TEXT NOT NULL, estimated_minutes INTEGER NOT NULL DEFAULT 1,
+     urgency TEXT NOT NULL DEFAULT 'normal', mode TEXT NOT NULL DEFAULT 'async',
+     status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','in_progress','decided','expired','reversed','withdrawn')),
+     unread INTEGER NOT NULL DEFAULT 1,
+     fallback_option_id TEXT, selected_option_id TEXT, human_note TEXT,
+     agent_chosen_option_id TEXT, agent_custom_choice_label TEXT, agent_update_note TEXT,
+     agent_updated_at INTEGER, reversed_to_option_id TEXT, reversal_message TEXT, reversed_at INTEGER,
+     delivery_status TEXT NOT NULL DEFAULT 'none', delivery_error TEXT, delivery_mutation_id TEXT,
+     expires_at INTEGER, decided_at INTEGER, expired_at INTEGER,
+     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+     option_previews_json TEXT NOT NULL, comment_pin_count INTEGER NOT NULL DEFAULT 0,
+     comment_pins_json TEXT NOT NULL DEFAULT '[]', progress_lines_json TEXT NOT NULL DEFAULT '[]',
+     source_chain_id TEXT, interaction_json TEXT, context_markdown TEXT, visual_artifact_json TEXT NOT NULL,
+     options_json TEXT NOT NULL, agent_update_artifact_json TEXT, anchor_json TEXT,
+     withdrawn_at INTEGER, withdrawn_reason TEXT
+   );
+   CREATE TABLE decision_events (
+     id TEXT PRIMARY KEY, decision_id TEXT NOT NULL REFERENCES decisions(id),
+     actor_kind TEXT NOT NULL, actor_id TEXT NOT NULL, event_type TEXT NOT NULL, summary TEXT NOT NULL,
+     payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
+   );
+   CREATE TABLE mutation_receipts (
+     client_mutation_id TEXT PRIMARY KEY, decision_id TEXT NOT NULL REFERENCES decisions(id),
+     fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL, delivery_json TEXT
+   );
+   INSERT INTO decisions (
+     id, short_num, version, project_id, project_name, thread_id, crew_name, member_address, agent_name, provider_id, function_name,
+     source_kind, source_ref, variant, primary_action_verb, subject, header, estimated_minutes, urgency, mode, status,
+     unread, fallback_option_id, selected_option_id, human_note, agent_chosen_option_id, agent_custom_choice_label,
+     agent_update_note, agent_updated_at, reversed_to_option_id, reversal_message, reversed_at, delivery_status,
+     delivery_error, delivery_mutation_id, expires_at, decided_at, expired_at, created_at, updated_at, option_previews_json,
+     comment_pin_count, comment_pins_json, progress_lines_json, source_chain_id, interaction_json, context_markdown,
+     visual_artifact_json, options_json, agent_update_artifact_json, anchor_json
+   ) SELECT id, short_num, version, project_id, project_name, thread_id, crew_name, member_address, agent_name, provider_id, function_name,
+     source_kind, source_ref, variant, primary_action_verb, subject, header, estimated_minutes, urgency, mode, status,
+     unread, fallback_option_id, selected_option_id, human_note, agent_chosen_option_id, agent_custom_choice_label,
+     agent_update_note, agent_updated_at, reversed_to_option_id, reversal_message, reversed_at, delivery_status,
+     delivery_error, delivery_mutation_id, expires_at, decided_at, expired_at, created_at, updated_at, option_previews_json,
+     comment_pin_count, comment_pins_json, progress_lines_json, source_chain_id, interaction_json, context_markdown,
+     visual_artifact_json, options_json, agent_update_artifact_json, anchor_json FROM _decisions_temp;
+   INSERT INTO decision_events SELECT * FROM _decision_events_temp;
+   INSERT INTO mutation_receipts SELECT * FROM _mutation_receipts_temp;
+   UPDATE decisions SET status = 'withdrawn' 
+     WHERE status = 'decided' AND selected_option_id IS NULL 
+     AND EXISTS (SELECT 1 FROM decision_events e WHERE e.decision_id = decisions.id AND e.event_type = 'withdrawn');
+   DROP TABLE _decisions_temp;
+   DROP TABLE _decision_events_temp;
+   DROP TABLE _mutation_receipts_temp;
+   CREATE UNIQUE INDEX decisions_source_uniq ON decisions(source_kind, source_ref) WHERE source_ref IS NOT NULL;
+   CREATE INDEX decisions_open ON decisions(urgency DESC, expires_at IS NULL, expires_at, created_at DESC, short_num DESC) WHERE status='open';
+   CREATE INDEX decisions_expires ON decisions(expires_at) WHERE status='open' AND expires_at IS NOT NULL;
+   CREATE INDEX decisions_history ON decisions(COALESCE(reversed_at, agent_updated_at, expired_at, decided_at, updated_at) DESC, short_num DESC)
+     WHERE status IN ('decided','expired','reversed','withdrawn');
+   CREATE INDEX decisions_status ON decisions(status, updated_at DESC, short_num DESC);
+   CREATE INDEX decisions_project ON decisions(project_id, status, updated_at DESC);
+   CREATE INDEX decisions_thread ON decisions(thread_id, status, updated_at DESC);
+   CREATE INDEX decisions_updated ON decisions(updated_at DESC, short_num DESC);
+   CREATE INDEX decisions_counts ON decisions(status, urgency, expires_at, unread, agent_updated_at, project_id, thread_id);
+   CREATE INDEX decision_events_by_decision ON decision_events(decision_id, created_at);`,
 ];
 
 type Approval = Extract<PluginThreadEventPayloads["interaction.pending"]["interaction"]["payload"], { kind: "approval" }>;
@@ -165,7 +235,7 @@ const summaryColumns = `id, short_num AS shortNum, version, project_id AS projec
  selected_option_id AS selectedOptionId, agent_chosen_option_id AS agentChosenOptionId,
  agent_custom_choice_label AS agentCustomChoiceLabel, agent_update_note AS agentUpdateNote,
  agent_updated_at AS agentUpdatedAt, reversed_to_option_id AS reversedToOptionId,
- reversal_message AS reversalMessage, reversed_at AS reversedAt, comment_pin_count AS commentPinCount,
+ reversal_message AS reversalMessage, reversed_at AS reversedAt, withdrawn_at AS withdrawnAt, withdrawn_reason AS withdrawnReason, comment_pin_count AS commentPinCount,
  delivery_status AS deliveryStatus, expires_at AS expiresAt, decided_at AS decidedAt,
  expired_at AS expiredAt, created_at AS createdAt, updated_at AS updatedAt`;
 
@@ -270,7 +340,8 @@ export class DecisionStore implements HealthDecisionSource {
       count(*) FILTER(WHERE status='in_progress') AS inProgress,
       count(*) FILTER(WHERE status='expired') AS expired,
       count(*) FILTER(WHERE status='expired' AND (unread=1 OR agent_updated_at>=?)) AS expiredNeedsReview,
-      count(*) FILTER(WHERE status IN ('decided','reversed')) AS decided FROM decisions`)
+      count(*) FILTER(WHERE status IN ('decided','reversed')) AS decided,
+      count(*) FILTER(WHERE status='withdrawn') AS withdrawn FROM decisions`)
       .get(now, now + 900_000, now - reviewWindow)!;
     const group = (column: "project_id" | "thread_id") => Object.fromEntries(
       this.db.prepare<[], { key: string; n: number }>(`SELECT ${column} AS key, count(*) AS n FROM decisions
@@ -288,7 +359,7 @@ export class DecisionStore implements HealthDecisionSource {
       order = "urgency DESC, expires_at IS NULL, expires_at, created_at DESC, short_num DESC";
     } else if (tab === "in_progress") where.push("status='in_progress'");
     else if (tab === "expired_decided") {
-      where.push(expiredOnly ? "status='expired'" : "status IN ('decided','expired','reversed')");
+      where.push(expiredOnly ? "status='expired'" : "status IN ('decided','expired','reversed','withdrawn')");
       order = historyDate + " DESC, short_num DESC";
     } else if (expiredOnly) where.push("status='expired'");
     if (projectId) { where.push("project_id=?"); args.push(projectId); }
@@ -555,7 +626,7 @@ export class DecisionStore implements HealthDecisionSource {
       const text = reason.trim();
       if (!text) refuse("Give a reason for withdrawing.");
       return {
-        fields: { status: "decided", selected_option_id: null, unread: 0, decided_at: now },
+        fields: { status: "withdrawn", selected_option_id: null, unread: 0, withdrawn_at: now, withdrawn_reason: text },
         actor: "agent", type: "withdrawn", summary: `Withdrawn: ${text}`, payload: { reason: text },
       };
     }).decision;
@@ -587,6 +658,7 @@ export class DecisionStore implements HealthDecisionSource {
   addCommentPin({ decisionId, pinId, ...input }: RpcInput<"addCommentPin">) {
     const id = pinId ?? identifier("pin");
     const { decision } = this.change(decisionId, (d, now) => {
+      requireNotWithdrawn(d);
       const fields = pinFields(d, [{ ...input, id }], now);
       if (fields.comment_pins_json === JSON.stringify(d.commentPins)) return null;
       return { fields, type: "comment_pinned", summary: "Pinned a comment", payload: { pinId: id, ...input } };
@@ -596,6 +668,7 @@ export class DecisionStore implements HealthDecisionSource {
 
   updateCommentPin(input: RpcInput<"updateCommentPin">) {
     return this.change(input.decisionId, d => {
+      requireNotWithdrawn(d);
       const existing = d.commentPins.find(pin => pin.id === input.pinId);
       if (!existing) refuse("Comment pin not found.", "not_found");
       if (input.text != null && !input.text.trim()) refuse("Enter a comment.");
@@ -638,6 +711,7 @@ export class DecisionStore implements HealthDecisionSource {
 
   recordAgentExpiredUpdate(input: RpcInput<"updateExpired">) {
     return this.change(input.id, (d, now) => {
+      requireNotWithdrawn(d);
       if (d.status !== "expired" && d.status !== "open") refuse("This decision is already settled.", "conflict");
       const label = input.customChoiceLabel?.trim();
       if (Number(!!input.chosenOptionId) + Number(!!label) !== 1 || !input.summary.trim())
@@ -659,6 +733,7 @@ export class DecisionStore implements HealthDecisionSource {
 
   markReversed(input: RpcInput<"reverse">): Mutation {
     return this.change(input.id, (d, now) => {
+      requireNotWithdrawn(d);
       if (d.status !== "expired" && d.status !== "decided") refuse("Reverse a decided or expired decision.", "conflict");
       const target = findOption(d, input.reversedToOptionId);
       const previous = d.agentChosenOptionId ?? d.selectedOptionId;
@@ -727,7 +802,12 @@ function isActive(d: { status: DecisionStatus }) {
 }
 
 function requireActive(d: DecisionDetail) {
+  if (d.status === "withdrawn") refuse("This decision was withdrawn.", "conflict");
   if (!isActive(d)) refuse("This decision is closed. Use reverse to change the choice.", "conflict");
+}
+
+function requireNotWithdrawn(d: DecisionDetail) {
+  if (d.status === "withdrawn") refuse("This decision was withdrawn.", "conflict");
 }
 
 function pinFields(d: DecisionDetail, inputs: CommentPinInput[] | undefined, now: number): Changes {

@@ -3,7 +3,11 @@ import { constants, createReadStream } from "node:fs";
 import { chmod, copyFile, lstat, mkdir, open, rename, statfs, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, posix, win32 } from "node:path";
 import { Readable } from "node:stream";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+
+const execFileAsync = promisify(execFile);
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import { visualArtifactSchema, visualCardItemSchema, type VisualArtifact } from "./contract";
@@ -39,7 +43,8 @@ export function byteRange(header: string | undefined, size: number): { start: nu
   const spec = header === undefined ? null : /^\s*bytes\s*=(.*)$/i.exec(header);
   if (!spec || spec[1].includes(",")) return "all";
   const match = /^(\d*)-(\d*)$/.exec(spec[1].trim());
-  if (!match || (!match[1] && !match[2]) || size < 1) return null;
+  if (!match || (!match[1] && !match[2])) return "all";
+  if (size < 1) return null;
   const last = size - 1;
   const [start, end] = match[1]
     ? [Number(match[1]), match[2] ? Math.min(Number(match[2]), last) : last]
@@ -322,35 +327,54 @@ export function createArtifacts(bb: BbPluginApi, db: Database.Database, options:
     return { artifactId: id, assetUrl: `${route}/asset?id=${id}` };
   }
 
-  // The card plays the file as it was when the card was sent. On APFS the clone
-  // shares the original's blocks, so a 400 MB film writes no new data.
   async function saveVideo(path: string, location: Location) {
     if (!posix.isAbsolute(path)) throw new Error("Use an absolute video path.");
-    // BB's server reads the path itself, and the SDK has no ranged read on another host.
     const server = await bb.sdk.system.config().then(c => c.primaryHostId, () => null);
     if (!server || location.hostId !== server) throw new Error(ANOTHER_MACHINE);
-    const { size } = await readHead(path);
+    const { mime, size } = await readHead(path);
+    const sha = await sha256File(path);
+    const id = `vid_${hash(mime + ":" + sha).slice(0, 60)}`;
     await assetDirectory();
-    if (await freeBytes(assets) - size < FREE_FLOOR) {
-      throw new Error("Copying this video would leave less than 20 GiB free on BB's disk. Pass a url instead.");
+
+    const existing = getVideo.get(id);
+    const kept = existing ? await openVideo(existing).catch(() => null) : null;
+    if (kept) {
+      await kept.close();
+      return { artifactId: id, url: `${route}/video?id=${id}` };
     }
+
+    const freeAvail = await freeBytes(assets);
+    if (freeAvail < 256 * 1024 * 1024) {
+      throw new Error("Disk full: less than 256 MiB free.");
+    }
+
     const tmp = join(assets, `.${randomUUID()}`);
     try {
-      await copyFile(path, tmp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-      await chmod(tmp, 0o600);
-      // Check and hash the copy, not the original, which can change after this point.
-      const { mime, size: copied } = await readHead(tmp);
-      const sha = await sha256File(tmp);
-      const id = `vid_${hash(mime + ":" + sha).slice(0, 60)}`;
-      const existing = getVideo.get(id);
-      const kept = existing ? await openVideo(existing).catch(() => null) : null;
-      await kept?.close();
-      if (kept) await unlink(tmp);
-      else {
-        await rename(tmp, videoFile(sha, mime));
-        insert.run(id, sha, mime, "video", null, videoFile(sha, mime), copied, Date.now());
+      try {
+        await execFileAsync("/bin/cp", ["-c", "-n", "--", path, tmp]);
+      } catch (err) {
+        if (freeAvail - size < FREE_FLOOR) {
+          throw new Error("Copying this video would leave less than 20 GiB free on BB's disk. Pass a url instead.");
+        }
+        await copyFile(path, tmp, constants.COPYFILE_EXCL);
       }
-      return { artifactId: id, url: `${route}/video?id=${id}` };
+      
+      await chmod(tmp, 0o600);
+      const finalHead = await readHead(tmp);
+      const finalSha = await sha256File(tmp);
+      const finalId = `vid_${hash(finalHead.mime + ":" + finalSha).slice(0, 60)}`;
+      
+      const finalExisting = getVideo.get(finalId);
+      const finalKept = finalExisting ? await openVideo(finalExisting).catch(() => null) : null;
+      if (finalKept) {
+        await finalKept.close();
+        await unlink(tmp).catch(() => {});
+        return { artifactId: finalId, url: `${route}/video?id=${finalId}` };
+      }
+
+      await rename(tmp, videoFile(finalSha, finalHead.mime));
+      insert.run(finalId, finalSha, finalHead.mime, "video", null, videoFile(finalSha, finalHead.mime), finalHead.size, Date.now());
+      return { artifactId: finalId, url: `${route}/video?id=${finalId}` };
     } catch (error) {
       await unlink(tmp).catch(() => {});
       throw error;
@@ -477,5 +501,36 @@ export function createArtifacts(bb: BbPluginApi, db: Database.Database, options:
     }, { auth: "local" });
   }
 
-  return { ingest, registerRoutes };
+  async function gcUnusedAssets(dryRun = false) {
+    let deletedCount = 0;
+    try {
+      const { readdir, stat, unlink } = await import("node:fs/promises");
+      const files = await readdir(assets).catch(() => []);
+      const activeRows = db.prepare("SELECT file_path FROM artifacts WHERE file_path IS NOT NULL").all() as { file_path: string }[];
+      
+      const activePaths = new Set(activeRows.map(r => r.file_path));
+      const activeBasenames = new Set(activeRows.map(r => {
+        const parts = r.file_path.split(/[/\\]/);
+        return parts[parts.length - 1];
+      }));
+
+      const now = Date.now();
+      
+      for (const file of files) {
+        const p = join(assets, file);
+        if (activePaths.has(p) || activeBasenames.has(file)) continue;
+
+        const info = await stat(p).catch(() => null);
+        if (info && info.isFile() && (now - info.mtimeMs) > 5 * 60 * 1000) {
+          if (!dryRun) {
+            await unlink(p).catch(() => {});
+          }
+          deletedCount++;
+        }
+      }
+    } catch (err) {}
+    return { deletedCount };
+  }
+
+  return { ingest, registerRoutes, gcUnusedAssets };
 }

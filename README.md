@@ -59,7 +59,7 @@ instructions: |
 - `decision_status` — Inspect recent choices, notes, comment pins, and reversals for the current thread or crew seat.
 - `decision_withdraw` — Withdraw your own open decision with a reason. It leaves Needs you and records no choice.
 
-A `video` artifact (`path` on BB's server machine, or `url`) plays in the card with native controls. It never autoplays, and playing or seeking never picks an option.
+A `video` or `image` artifact plays/shows in the card (and omits mismatched option previews when showing one video or image). Decisions can be withdrawn via `decision_withdraw` or CLI (`bb loop withdraw`) which sets a `withdrawn` state, keeping it in history.
 
 See [skills/agent-loop/SKILL.md](skills/agent-loop/SKILL.md) for the field reference and ready-to-copy 2-option templates (enforced character and validation limits live in [lib/agent-tools.ts](lib/agent-tools.ts)).
 

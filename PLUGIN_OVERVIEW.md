@@ -10,7 +10,7 @@ Keep agent choices moving without reading long thread messages or losing your pl
 
 ## How it works
 
-Agent Loop registers `decision_request`, `decision_update_expired`, `decision_status`, and `decision_withdraw`, ships the `agent-loop` skill with 2-option visual templates, and adds standing instructions favoring two visual options with previews on both. A video artifact plays in the card and never picks an option when played. Data stays in BB's local SQLite database, with uploaded images and videos in an `assets` folder beside it. The `bb loop` CLI provides `ask`, `list`, `show`, `answer`, `update-expired`, `reverse`, `withdraw`, `health`, `metric`, and `sync`.
+Agent Loop registers `decision_request`, `decision_update_expired`, `decision_status`, and `decision_withdraw`, ships the `agent-loop` skill with 2-option visual templates, and adds standing instructions favoring two visual options with previews on both. A video or image artifact plays/shows in the card (and omits mismatched option previews when showing one video or image). Decisions can be withdrawn by the asking agent via `decision_withdraw` or CLI (`bb loop withdraw`) which promotes the decision to a `withdrawn` state, keeping it in `Expired & decided` history. Data stays in BB's local SQLite database, with uploaded images and videos in an `assets` folder beside it. The `bb loop` CLI provides `ask`, `list`, `show`, `answer`, `update-expired`, `reverse`, `withdraw`, `gc`, `health`, `metric`, and `sync`.
 
 ## Requirements
 

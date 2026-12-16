@@ -46,7 +46,7 @@ function decision(id: string, functionName: string, subject: string): DecisionSu
     agentChosenOptionId: null, agentChosenOptionKey: null, agentChosenOptionLabel: null,
     agentCustomChoiceLabel: null, agentUpdateNote: null, agentUpdatedAt: null,
     reversedToOptionId: null, reversedToOptionKey: null, reversedToOptionLabel: null,
-    reversalMessage: null, reversedAt: null, commentPinCount: 0,
+    reversalMessage: null, reversedAt: null, withdrawnAt: null, withdrawnReason: null, commentPinCount: 0,
     deliveryStatus: "none", expiresAt: null, decidedAt: null, expiredAt: null, createdAt: now, updatedAt: now,
   };
 }

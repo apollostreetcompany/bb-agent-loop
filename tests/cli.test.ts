@@ -202,7 +202,7 @@ describe("bb loop", () => {
     expect((await json(["show", "1"])).decision.status).toBe("open");
 
     expect(await json(["withdraw", "#1", "--reason", "Sent a newer cut"])).toMatchObject({
-      short_num: 1, status: "decided", selected_option_id: null, withdrawn: true,
+      short_num: 1, status: "withdrawn", selected_option_id: null, withdrawn: true,
     });
     const { decision } = await json(["show", "1"]);
     expect(decision.events.at(-1)).toMatchObject({ eventType: "withdrawn", summary: "Withdrawn: Sent a newer cut" });

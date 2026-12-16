@@ -392,10 +392,10 @@ describe("Agent Loop tools", () => {
     await expect(harness.callAgentTool("decision_withdraw", { ...withdraw, reason: "  " }, ctx)).rejects.toThrow(/arguments are invalid/);
 
     expect(await tool(withdraw, "decision_withdraw")).toMatchObject({
-      short_num: 1, status: "decided", selected_option_id: null, withdrawn: true,
+      short_num: 1, status: "withdrawn", selected_option_id: null, withdrawn: true,
     });
     const d = await detail();
-    expect(d).toMatchObject({ status: "decided", selectedOptionId: null, unread: false });
+    expect(d).toMatchObject({ status: "withdrawn", selectedOptionId: null, unread: false });
     expect(d.events.at(-1)).toMatchObject({ eventType: "withdrawn", actorKind: "agent", summary: "Withdrawn: Sent a newer cut",
       payload: { reason: "Sent a newer cut" } });
     expect(await harness.callRpc("counts", {})).toMatchObject({ needsYou: 0 });
@@ -415,7 +415,7 @@ describe("Agent Loop tools", () => {
     const { block, tool, detail } = fixture();
     const { answer } = await block();
     await tool({ decision_id: "#1", reason: "Asked in the wrong thread" }, "decision_withdraw");
-    expect(await answer).toMatchObject({ status: "decided", cancelled: true });
+    expect(await answer).toMatchObject({ status: "withdrawn", cancelled: true });
     expect((await detail()).events.map(e => e.eventType)).toEqual(["created", "withdrawn"]);
   });
 

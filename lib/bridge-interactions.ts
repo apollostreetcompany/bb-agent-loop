@@ -365,7 +365,7 @@ export async function captureThreadAnchor(
   return bounded(async signal => {
     try {
       const timeline = await bb.sdk.threads.timeline({
-        threadId, segmentLimit: "2", summaryOnly: "false", includeNestedRows: "true", signal,
+        threadId, segmentLimit: "2", includeNestedRows: "true", signal,
       });
       if (timeline && "rows" in timeline && Array.isArray(timeline.rows)) {
         const found = anchorFromTimeline(timeline.rows, opts);

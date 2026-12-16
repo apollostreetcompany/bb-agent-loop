@@ -43,7 +43,7 @@ export function Inspect({ decision: d, artifact, option, actions, fullscreen, on
   const open = pins.filter(pin => !pin.resolved);
   const count = open.length;
   const saving = actions.add.isPending || actions.update.isPending;
-  const canSendComments = d.status !== "decided" && d.status !== "reversed";
+  const canSendComments = d.status !== "decided" && d.status !== "reversed" && d.status !== "withdrawn";
   const canSend = canSendComments && count > 0 && !saving && !actions.send.isPending && !draft;
   const { title } = decisionCopy(d.subject, d.header);
   const explicitTitle = artifactTitle(artifact) ||

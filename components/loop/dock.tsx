@@ -10,6 +10,7 @@ import { Icon } from "../ui/icon";
 import { Artifact, imageSource, keyFor } from "../visual/artifact";
 import { ActiveCard, UndoBar, useArrival } from "./queue";
 import { flushPendingPick, undoPendingPick, usePendingPick } from "./undo-queue";
+import { keepsOwnArtifact, visibleArtifact } from "./options";
 
 const empty: DecisionSummary[] = [];
 
@@ -17,9 +18,10 @@ function Miniature({ d, detail }: { d: DecisionSummary; detail?: DecisionDetail 
   const { title, prompt } = decisionCopy(d.subject, d.header);
   const options = d.optionPreviews.slice(0, d.variant === "ship" ? 1 : d.variant === "compare" ? 3 : 4);
   const single = !options.length || d.variant === "ship" || (!!detail && !detail.options.some(o => o.preview));
-  if (single && detail) {
+  if (detail && (single || keepsOwnArtifact(detail))) {
     const option = detail.options[0];
-    return <Artifact artifact={option?.preview ?? detail.visualArtifact} cacheKey={keyFor(detail, option)} title={title} thumbnail hideTitle />;
+    const artifact = visibleArtifact(detail, option);
+    return <Artifact artifact={artifact} cacheKey={keyFor(detail, option)} title={title} thumbnail hideTitle />;
   }
   return <div className="al-mini-grid" data-variant={d.variant}>
     {options.map(thumb => {

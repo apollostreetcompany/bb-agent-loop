@@ -96,8 +96,9 @@ export default function plugin(bb: BbPluginApi) {
     },
   };
   artifacts.registerRoutes();
+  artifacts.gcUnusedAssets().catch(() => bb.log.warn("Failed to gc unused assets"));
   bb.rpc.register(rpcContract, rpc, { experimental_discoverable: true });
-  registerCli(bb, { request: agents.request, withdraw: agents.withdraw, rpc });
+  registerCli(bb, { request: agents.request, withdraw: agents.withdraw, gcUnusedAssets: artifacts.gcUnusedAssets, rpc });
 
   async function reconcile(thread: Parameters<typeof interactions.reconcile>[0]) {
     try { await interactions.reconcile(thread, lifetime.signal); }

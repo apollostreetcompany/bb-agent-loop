@@ -33,7 +33,7 @@ type CardProps = {
 
 function status(d: DecisionDetail) {
   if (d.status === "reversed" || d.reversedToOptionKey) return `Reversed to ${d.reversedToOptionKey}`;
-  if (d.status === "decided" && !d.selectedOptionKey && d.events.some(e => e.eventType === "withdrawn")) return "Withdrawn";
+  if (d.status === "withdrawn") return "Withdrawn";
   if (d.status === "decided") return d.selectedOptionKey ? `Decided · ${d.selectedOptionKey}` : "Decided";
   if (d.status === "expired") {
     const label = d.agentChosenOptionKey ?? d.agentCustomChoiceLabel;
@@ -173,8 +173,8 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
   const chosen = currentChoice(d);
   const selectedId = selection?.version === d.version && selection.status === d.status ? selection.id : defaultOption(d);
   const selected = d.options.find(o => o.id === selectedId);
-  const historical = d.status === "expired" || d.status === "decided";
-  const reversing = historical && !!selected && selected.id !== chosen;
+  const historical = d.status === "expired" || d.status === "decided" || d.status === "withdrawn";
+  const reversing = historical && d.status !== "withdrawn" && !!selected && selected.id !== chosen;
   const ship = d.variant === "ship";
   const activeEditor = !historical && d.status !== "reversed" && (editor ?? (d.variant === "stage" ? "note" : null));
   const intent: Intent = historical ? (reversing ? "reverse" : "message") :
@@ -215,7 +215,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
   }
   function choose(index: number, allowInstant = false) {
     const option = d.options[index];
-    if (busy || receipt || d.status === "reversed" || !option) return false;
+    if (busy || receipt || d.status === "reversed" || d.status === "withdrawn" || !option) return false;
     if (allowInstant && instantCompare) {
       quickPick(option);
       return true;
@@ -225,7 +225,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
   }
   function inspect(id: string | null) { select(id); setFull(true); }
   function focusEditor(kind: Editor) {
-    if (d.status === "reversed") return;
+    if (d.status === "reversed" || d.status === "withdrawn") return;
     if (!historical) edit(kind);
     if (field.current) field.current.focus();
   }
@@ -253,7 +253,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
     navigate.toThread(d.threadId, { split: true });
   }
 
-  const disabled = busy || !!receipt || d.status === "reversed" ||
+  const disabled = busy || !!receipt || d.status === "reversed" || d.status === "withdrawn" ||
     (intent === "message" && (d.status !== "expired" || !text.trim())) ||
     (intent === "decide" && !selected) || (intent === "ask" && !text.trim());
   function commit() {
@@ -336,7 +336,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
     }} />;
   const canReverse = d.options.some(o => o.id !== chosen);
   const footer = <form className={cn("al-actions", inbox && "al-floating")} onSubmit={e => { e.preventDefault(); commit(); }}>
-    {d.status === "reversed" ? <button type="button" className="al-action" onClick={onClose}>Back to Inbox</button> :
+    {d.status === "reversed" || d.status === "withdrawn" ? <button type="button" className="al-action" onClick={onClose}>Back to Inbox</button> :
       historical ? <>
         {(reversing || d.status === "expired") && input}
         {!reversing && d.status === "decided" && d.threadId &&
@@ -350,7 +350,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
           {ship ? "Not yet" : "None of these"}
         </button>}
       </>}
-    {d.status !== "reversed" && (d.status !== "decided" || reversing) &&
+    {d.status !== "reversed" && d.status !== "withdrawn" && (d.status !== "decided" || reversing) &&
       <button className={intent === "message" ? "al-outline" : "al-primary"} type="submit" disabled={disabled}
         data-testid={reversing ? "reversal-cta" : ship && d.options.length === 1 ? `option-${selected?.key}` : undefined}>
         {label} <kbd aria-hidden className="al-return">⏎</kbd>
@@ -397,13 +397,19 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
             {subtitle && <p className="al-prompt">{subtitle}</p>}
             {context && <CatchUp d={d} title={title} subtitle={subtitle} showJump={!inbox && !!d.threadId} jumpToContext={jumpToContext} jumpLabel={jumpLabel} />}
             <HistoryBanner decision={d} />
+            {d.status === "withdrawn" && <div className="al-expired al-withdrawn" data-testid="withdrawn-banner">
+              <div><Icon name="X" className="al-icon" />
+                <strong>Withdrawn by {d.agentName}</strong>
+              </div>
+              {d.withdrawnReason && !sameCopy(d.withdrawnReason, "Withdrawn") && <p>{d.withdrawnReason}</p>}
+            </div>}
             {(failure || d.deliveryStatus === "failed") && <div className="al-failure" role="alert">
               {failure || d.deliveryError || "Delivery failed."}
               {d.threadId && <button type="button" className="al-action" onClick={openAgent}>Open thread</button>}
             </div>}
             <Options decision={d} title={title} selected={selected} select={select} inspect={inspect} split={split}
               instantCompare={instantCompare} oneClickStage={oneClickStage} onQuickPick={quickPick} />
-            {historical && !reversing && canReverse && <small className="al-reverse-hint">Pick another option above to reverse</small>}
+            {historical && !reversing && canReverse && d.status !== "withdrawn" && <small className="al-reverse-hint">Pick another option above to reverse</small>}
             {inbox && !narrow && !split && <button className="al-outline" type="button" onClick={() => showSplit(true)}>Side view</button>}
             {(inbox || d.status !== "open") && <History d={d} />}
           </div>

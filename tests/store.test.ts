@@ -266,14 +266,14 @@ describe("video artifacts", () => {
       expect(part.headers.get("accept-ranges")).toBe("bytes");
       expect(Buffer.from(await part.arrayBuffer()), range).toEqual(bytes.subarray(start, end + 1));
     }
-    for (const range of [`bytes=${size}-`, "bytes=9-3", "bytes=-0", "bytes=abc", "bytes=-"]) {
+    for (const range of [`bytes=${size}-`, "bytes=9-3", "bytes=-0"]) {
       const refused = await get(range);
       expect(refused.status, range).toBe(416);
       expect(refused.headers.get("content-range"), range).toBe(`bytes */${size}`);
       expect(refused.headers.get("accept-ranges"), range).toBe("bytes");
     }
     // Another unit, or several ranges at once, gets the whole film, as RFC 9110 allows.
-    for (const range of ["items=0-1", "bytes=0-1,4-5"]) {
+    for (const range of ["items=0-1", "bytes=0-1,4-5", "bytes=abc", "bytes=-"]) {
       const ignored = await get(range);
       expect(ignored.status, range).toBe(200);
       expect(Buffer.from(await ignored.arrayBuffer()), range).toEqual(bytes);
@@ -309,8 +309,12 @@ describe("video artifacts", () => {
 
     const elsewhere = videoHost({ server: null });
     await expect(elsewhere.ingest({ kind: "video", path }, { hostId: "server" })).rejects.toThrow(/another machine/);
-    const full = videoHost({ free: 20 * GiB });
-    await expect(full.ingest({ kind: "video", path }, { hostId: "server" })).rejects.toThrow(/20 GiB/);
+    const full = videoHost({ free: 100 * 1024 * 1024 });
+    const path2 = join(dirname(path), "film2.mp4");
+    await copyFile(path, path2);
+    const { appendFile } = await import("node:fs/promises");
+    await appendFile(path2, "x");
+    await expect(full.ingest({ kind: "video", path: path2 }, { hostId: "server" })).rejects.toThrow(/256 MiB/);
     expect(await full.stored()).toEqual([]);
   });
 
@@ -431,7 +435,7 @@ describe("durable decisions", () => {
     expect(store.listDecisions({ search: "' OR 1=1 --" }).total).toBe(0);
     expect(store.listDecisions({ search: "design" }).total).toBe(5);
     expect(store.counts(now)).toEqual({ needsYou: 5, urgent: 2, expiringSoon: 2, expired: 0,
-      inProgress: 0, expiredNeedsReview: 0, decided: 0, byProject: { p: 4, b: 1 }, byThread: { thr: 3, other: 1 } });
+      inProgress: 0, expiredNeedsReview: 0, decided: 0, withdrawn: 0, byProject: { p: 4, b: 1 }, byThread: { thr: 3, other: 1 } });
     expect(store.nextExpiringAt()).toBe(now + 1);
     expect(store.due(now + 1)).toEqual([next.id]);
     expect(store.due(now + 1, "b")).toEqual([]);
@@ -574,5 +578,44 @@ describe("durable decisions", () => {
     expect(cleanAnchor({ excerpt: "   \n  " })).toBeNull();
     expect(mergeAnchors({ turnId: "t1", excerpt: "keep" }, { messageId: "m1", excerpt: "   " }))
       .toEqual({ turnId: "t1", messageId: "m1", excerpt: "keep" });
+  });
+});
+
+describe("withdrawn decisions", () => {
+  function createStore() {
+    const { bb, harness } = createFakePluginHost({ pluginId: "agent-loop" });
+    onTestFinished(() => harness.dispose());
+    const db = bb.storage.database();
+    bb.storage.migrate(db, [...MIGRATIONS]);
+    const store = new DecisionStore(db, () => {});
+    return { db, store, harness };
+  }
+
+  it("adds withdrawn status and handles lifecycle correctly", async () => {
+    const { store } = createStore();
+    const d = store.createDecision({
+      projectId: "proj_1", projectName: "Project", agentName: "assistant", sourceKind: "native_async",
+      subject: "Test", header: "H",
+      visualArtifact: { kind: "markdown", markdown: "md" },
+      options: [{ id: "opt1", key: "A", label: "Option 1", summary: "summary" } as any],
+    });
+    
+    // Withdraw it
+    store.markWithdrawn(d.id, "not needed");
+    const d2 = store.getDecision(d.id)!;
+    expect(d2.status).toBe("withdrawn");
+    expect(d2.withdrawnReason).toBe("not needed");
+    expect(d2.withdrawnAt).toBeTypeOf("number");
+    
+    // Attempting to modify withdrawn decisions fails
+    expect(() => store.markReversed({ id: d.id, reversedToOptionId: "opt" })).toThrow("withdrawn");
+    expect(() => store.recordAgentExpiredUpdate({ id: d.id, summary: "sum", customChoiceLabel: "l" })).toThrow("withdrawn");
+    expect(() => store.markCommentsSent({ decisionId: d.id })).toThrow("withdrawn");
+    expect(() => store.addCommentPin({ decisionId: d.id, text: "hey", xPct: 0, yPct: 0 })).toThrow("withdrawn");
+    
+    const counts = store.counts();
+    expect(counts.withdrawn).toBe(1);
+    expect(counts.decided).toBe(0);
+    expect(counts.expired).toBe(0);
   });
 });

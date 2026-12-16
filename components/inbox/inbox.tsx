@@ -24,6 +24,7 @@ function statusLabel(item: DecisionSummary) {
       return key ? `Expired · Chose ${key}` : "Expired";
     }
     case "reversed": return `Reversed to ${item.reversedToOptionKey}`;
+    case "withdrawn": return "Withdrawn";
     case "decided": return item.selectedOptionKey ? `Decided · ${item.selectedOptionKey}` : "Decided";
     case "in_progress": return "In progress";
     default: return item.urgency === "urgent" || item.optionCount < 2 ? "Waiting on you" : `${item.optionCount} options`;
