@@ -12,6 +12,7 @@ import {
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { RequestOptions, WithdrawCaller } from "./agent-tools";
+import { redactLocalPaths, sanitizePublicError } from "./artifacts";
 import {
   decisionModeSchema,
   decisionTabSchema,
@@ -90,12 +91,12 @@ async function run(name: string, work: () => Promise<PluginCliResult>) {
     const hint = `Run \`bb loop ${name} --help\` for accepted values.`;
     if (error instanceof z.ZodError) {
       const issue = error.issues[0];
-      throw new PluginCliError(line(`${issue.path.join(".") || "Input"} — ${issue.message}`), {
+      throw new PluginCliError(line(redactLocalPaths(`${issue.path.join(".") || "Input"} — ${issue.message}`)), {
         code: "invalid_input", hint,
       });
     }
     if (error instanceof experimental_PluginRpcRefusal) {
-      throw new PluginCliError(line(error.message), {
+      throw new PluginCliError(line(sanitizePublicError(error, "Command failed.")), {
         code: error.code,
         hint: error.code === "not_found" ? findDecision
           : ["answer", "reverse", "update-expired", "withdraw"].includes(name)
@@ -103,7 +104,7 @@ async function run(name: string, work: () => Promise<PluginCliResult>) {
             : hint,
       });
     }
-    throw new PluginCliError(error instanceof Error ? line(error.message) : "Command failed.", { hint });
+    throw new PluginCliError(line(sanitizePublicError(error, "Command failed.")), { hint });
   }
 }
 

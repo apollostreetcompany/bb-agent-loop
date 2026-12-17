@@ -19,6 +19,7 @@ import {
 } from "../lib/contract";
 import { setProject } from "../components/shared/navigation";
 import { Artifact } from "../components/visual/artifact";
+import { dataUriBytes, MAX_SKETCH_BYTES } from "../components/visual/sketchpad";
 import { ANCHOR_HIGHLIGHT_MS, ANCHOR_TTL_MS, clearPendingAnchor, setPendingAnchor } from "../components/shared/anchor";
 import { ADVANCE_DELAY_MS, UNDO_WINDOW_MS, flushPendingPick } from "../components/loop/undo-queue";
 
@@ -168,6 +169,9 @@ function host(records: DecisionDetail[], extras: Handlers = {}): Driver {
       return { decision: { ...d, commentPins: [pin], commentPinCount: 1 }, pin };
     },
     updateCommentPin: ({ decisionId }) => ({ decision: find(decisionId)! }),
+    getProjectPreviewTheme: ({ projectId }) => ({
+      projectId, lightCss: "", darkCss: "", customCss: "", source: "none",
+    }),
     ...extras,
   };
   return { rpc, pluginId: "loop-test", experimental_rpcContract: rpcContract };
@@ -413,16 +417,17 @@ describe("Rapid triage", () => {
     key("1");
     expect(slot.getByTestId("option-A").getAttribute("aria-pressed")).toBe("true");
     key("Enter");
-    expect(card.textContent).toBe("✓ Sent to cover-design · back at work");
+    expect(card.textContent).toBe("✓ Sending to cover-design");
     expect(toast.success).not.toHaveBeenCalled();
     key("Enter", { repeat: true });
     await waitFor(() => expect(calls(slot, "decide")).toEqual([
       { id: "cover", optionId: "choice-0", clientMutationId: expect.any(String) },
     ]));
+    await act(async () => response.resolve(result(compare)));
+    expect(card.textContent).toBe("✓ Sent to cover-design");
     key("j");
     expect(await slot.findByText(stage.subject)).toBeTruthy();
     expect(calls(slot, "decide")).toHaveLength(1);
-    await act(async () => response.resolve(result(compare)));
   });
 
   it("shows the receipt for 650 ms and auto-advances without waiting for acknowledgement", async () => {
@@ -433,7 +438,7 @@ describe("Rapid triage", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     fireEvent.click(button(/Go with B/));
     await act(async () => { await vi.advanceTimersByTimeAsync(649); });
-    expect(slot.getByTestId("loop-card").textContent).toContain("Sent to cover-design");
+    expect(slot.getByTestId("loop-card").textContent).toContain("Sending to cover-design");
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     vi.useRealTimers();
     expect(await slot.findByText(stage.subject)).toBeTruthy();
@@ -523,7 +528,7 @@ describe("Rapid triage", () => {
     expect(document.activeElement).toBe(field());
     type("Keep the yellow label");
     fireEvent.keyDown(field(), { key: "Enter", metaKey: true });
-    expect(slot.getByTestId("loop-card").textContent).toContain("Sent to cover-design");
+    expect(slot.getByTestId("loop-card").textContent).toContain("Sending to cover-design");
     await waitFor(() => expect(slot.getByTestId("badge").textContent).toBe("0"));
     expect(calls(slot, "decide")[0]).toMatchObject({ optionId: "choice-0", note: "Keep the yellow label" });
     await act(async () => server.reject(new Error("Server refused the decision")));
@@ -576,8 +581,8 @@ describe("Rapid triage", () => {
     expect(slot.getByTestId("loop-card").dataset.variant).toBe("ship");
     expect(button("Not yet")).toBeTruthy();
     fireEvent.click(button(/Merge it/));
-    expect(slot.getByTestId("loop-card").textContent).toContain("back at work");
-    await waitFor(() => expect(calls(slot, "decide")).toHaveLength(1));
+    await waitFor(() => expect(slot.getByTestId("loop-card").textContent).toBe("✓ Sent to cover-design"));
+    expect(calls(slot, "decide")).toHaveLength(1);
     key("ArrowRight");
     expect(await slot.findByText("All clear")).toBeTruthy();
   });
@@ -1007,7 +1012,7 @@ describe("Inspect and comment pins", () => {
     key(" ");
     const dialog = await screen.findByTestId("artifact-fullscreen");
     fireEvent.click(button("Comments (1)"));
-    fireEvent.click(button("Edit"));
+    fireEvent.click(within(screen.getByRole("complementary", { name: "Comments" })).getByRole("button", { name: "Edit" }));
     const input = screen.getByLabelText("Comment text");
     fireEvent.change(input, { target: { value: "Raise the heading" } });
     fireEvent.click(button("Save"));
@@ -1015,6 +1020,7 @@ describe("Inspect and comment pins", () => {
     fireEvent.click(button("Resolve comment 1"));
     const reopen = await screen.findByRole("button", { name: "Reopen comment 1" });
     await waitFor(() => expect((reopen as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByTitle("Show pin")).toBeNull();
     expect(screen.queryByText(/Send 1 comment/)).toBeNull();
     fireEvent.click(reopen);
     await screen.findByRole("button", { name: /Send 1 comment to/ });
@@ -1070,7 +1076,7 @@ describe("Expired decisions and human reversal", () => {
     expect(cta.closest(".al-actions.al-floating")?.children).toHaveLength(2);
     expect(cta.previousElementSibling).toBe(field());
     fireEvent.click(cta);
-    expect(slot.getByTestId("loop-card").textContent).toBe("✓ Reversal sent to cover-design · switching to A");
+    expect(slot.getByTestId("loop-card").textContent).toBe("✓ Sending reversal to cover-design");
     expect(toast.success).not.toHaveBeenCalled();
     await waitFor(() => expect(calls(slot, "reverse")).toEqual([{
       id: "expired", reversedToOptionId: "choice-0", message: "Keep the original colors",
@@ -1081,6 +1087,7 @@ describe("Expired decisions and human reversal", () => {
     expect(calls(slot, "decide")).toHaveLength(0);
     expect(calls(slot, "messageExpired")).toHaveLength(0);
     await act(async () => response.resolve(result(d, "reversed")));
+    expect(slot.getByTestId("loop-card").textContent).toBe("✓ Reversal sent to cover-design");
   });
 
   it("sends a message about the agent’s custom choice without inventing a replacement", async () => {
@@ -1939,5 +1946,551 @@ describe("Default Loop, pop-up triage, 1-click picking and anchors", () => {
     fireEvent.click(button("Comments (1)"));
     expect(screen.queryByRole("button", { name: /Send 1 comment/ })).toBeNull();
     expect(screen.queryByLabelText("Comment note")).toBeNull();
+  });
+});
+
+describe("v0.4.0 upgrades: inline copy Edit, structured redirects, Draw/paste canvas, and project themes", () => {
+  const samplePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+  function emitCopyEdit(frame: HTMLIFrameElement, slotId: string, label: string, before: string, after: string) {
+    act(() => {
+      window.dispatchEvent(new MessageEvent("message", {
+        source: frame.contentWindow,
+        origin: "null",
+        data: { jsonrpc: "2.0", method: "ui/notifications/copy-edit", params: { slotId, label, before, after } },
+      }));
+    });
+  }
+
+  it("shows Interact | Edit | Comment | Draw for HTML, omits Edit for image, hides Edit/Draw on read-only, and keeps #5 absent", async () => {
+    const slot = mount("decision/cover", [compare]);
+    const dialog = await screen.findByTestId("artifact-fullscreen");
+    const modeGroup = within(dialog).getByRole("group", { name: "Preview mode" });
+    expect(within(modeGroup).getAllByRole("button").map(el => el.textContent?.trim())).toEqual([
+      "Interact", "Edit", "Comment", "Draw",
+    ]);
+    // #5 explicitly skipped: no per-preview Light/Dark toggle or Replay button.
+    expect(within(dialog).queryByRole("button", { name: /light|dark|replay/i })).toBeNull();
+    slot.lifecycle.unmount();
+
+    const imgDecision = decision({
+      id: "pic-1",
+      variant: "ship",
+      visualArtifact: { kind: "image", assetUrl: posterUrl, alt: "Poster mockup" },
+    });
+    const imgSlot = mount("decision/pic-1", [imgDecision]);
+    const imgDialog = await screen.findByTestId("artifact-fullscreen");
+    const imgModes = within(imgDialog).getByRole("group", { name: "Preview mode" });
+    expect(within(imgModes).getAllByRole("button").map(el => el.textContent?.trim())).toEqual([
+      "Interact", "Comment", "Draw",
+    ]);
+    imgSlot.lifecycle.unmount();
+
+    for (const status of ["decided", "reversed", "withdrawn", "expired"] as const) {
+      const ro = mount("decision/cover", [decision({ status, commentPins: [pin], commentPinCount: 1 })]);
+      const roDialog = await screen.findByTestId("artifact-fullscreen");
+      if (status === "expired") {
+        const roModes = within(roDialog).getByRole("group", { name: "Preview mode" });
+        expect(within(roModes).getAllByRole("button").map(el => el.textContent?.trim())).toEqual([
+          "Interact", "Comment",
+        ]);
+      } else {
+        // Read-only cards hide Preview mode (no Comment/Edit/Draw placement) and make Comments drawer strictly view-only.
+        expect(within(roDialog).queryByRole("group", { name: "Preview mode" })).toBeNull();
+        expect(within(roDialog).queryByTestId("comment-pin-layer")).toBeNull();
+      }
+      fireEvent.click(within(roDialog).getByRole("button", { name: "Comments (1)" }));
+      const drawer = within(roDialog).getByRole("complementary", { name: "Comments" });
+      expect(within(drawer).getByText(pin.text)).toBeTruthy();
+      if (status === "expired") {
+        expect(within(drawer).getByRole("button", { name: "Edit" })).toBeTruthy();
+        expect(within(drawer).getByRole("button", { name: /Send 1 comment/ })).toBeTruthy();
+      } else {
+        expect(within(drawer).queryByRole("button", { name: "Edit" })).toBeNull();
+        expect(within(drawer).queryByRole("button", { name: "Remove" })).toBeNull();
+        expect(within(drawer).queryByRole("button", { name: /Reply to comment/ })).toBeNull();
+        expect(within(drawer).queryByRole("button", { name: /Resolve comment/ })).toBeNull();
+      }
+      ro.lifecycle.unmount();
+
+      // Empty comments drawer: expired allows placing comments (with Send hidden at 0); read-only shows No comments.
+      const empty = mount("decision/cover", [decision({ status })]);
+      const emptyDialog = await screen.findByTestId("artifact-fullscreen");
+      fireEvent.click(within(emptyDialog).getByRole("button", { name: "Comments (0)" }));
+      const emptyDrawer = within(emptyDialog).getByRole("complementary", { name: "Comments" });
+      if (status === "expired") {
+        expect(within(emptyDrawer).getByRole("button", { name: "Place a comment" })).toBeTruthy();
+        expect(within(emptyDrawer).queryByRole("button", { name: /Send/ })).toBeNull();
+      } else {
+        expect(within(emptyDrawer).queryByRole("button", { name: "Place a comment" })).toBeNull();
+        expect(within(emptyDrawer).getByText("No comments")).toBeTruthy();
+      }
+      empty.lifecycle.unmount();
+    }
+  });
+
+  it("opens full-screen Inspect directly in Edit mode, dedupes/resets copy diffs, delivers them in decide, and renders history", async () => {
+    localStorage.setItem("loop-test:one-click", "false");
+    const slot = mount("loop", [stage]);
+    await slot.findByTestId("loop-card");
+    fireEvent.click(button("Edit copy"));
+    const dialog = await screen.findByTestId("artifact-fullscreen");
+    const modeGroup = within(dialog).getByRole("group", { name: "Preview mode" });
+    expect(within(modeGroup).getByRole("button", { name: "Edit" }).getAttribute("aria-pressed")).toBe("true");
+    const frame = dialog.querySelector("iframe") as HTMLIFrameElement;
+
+    // Emit edit, update same slot (deduped), emit second slot, then revert second slot (dropped).
+    emitCopyEdit(frame, "hero", "Hero", "Old headline", "Better headline");
+    emitCopyEdit(frame, "hero", "Hero", "Old headline", "Final headline");
+    emitCopyEdit(frame, "cta", "CTA", "Start", "Begin");
+    expect(within(dialog).getByTestId("copy-edits-strip").textContent).toContain("Copy edits (2)");
+    emitCopyEdit(frame, "cta", "CTA", "Start", "Start");
+    const strip = within(dialog).getByTestId("copy-edits-strip");
+    expect(strip.textContent).toContain("Copy edits (1)");
+    expect(strip.textContent).toContain("Option A");
+    expect(strip.textContent).toContain("Old headline");
+    expect(strip.textContent).toContain("Final headline");
+    expect(strip.querySelector(".al-copy-pill")?.getAttribute("title")).toBe('Option A / Hero: "Old headline" -> "Final headline"');
+
+    // Reset clears the diff strip.
+    fireEvent.click(within(strip).getByRole("button", { name: "Reset" }));
+    expect(within(dialog).queryByTestId("copy-edits-strip")).toBeNull();
+
+    // Edit again, close full screen, verify diff strip carries onto card and delivers with decide.
+    emitCopyEdit(frame, "hero", "Hero", "Old headline", "Calm headline");
+    fireEvent.click(button("Close full screen"));
+    expect(slot.getByTestId("copy-edits-strip").textContent).toContain("Copy edits (1)");
+    fireEvent.click(button(/Go with A/));
+    await waitFor(() => expect(calls(slot, "decide")[0]).toMatchObject({
+      id: stage.id,
+      optionId: "choice-0",
+      copyEdits: [{ optionId: "choice-0", slotId: "hero", label: "Hero", before: "Old headline", after: "Calm headline" }],
+    }));
+    slot.lifecycle.unmount();
+
+    // Persisted copy edits & sketchUrl render cleanly in decided history view.
+    const decided = decision({
+      id: "done-edits",
+      status: "decided",
+      selectedOptionId: "choice-0",
+      selectedOptionKey: "A",
+      copyEdits: [{ optionId: "choice-0", slotId: "hero", label: "Hero", before: "Old", after: "New" }],
+      sketchUrl: posterUrl,
+    });
+    const hist = mount("inbox/done-edits", [decided]);
+    const editsEl = await hist.findByTestId("persisted-copy-edits");
+    expect(editsEl.textContent).toContain("Copy edits (1)");
+    expect(editsEl.textContent).toContain("Option A / Hero:");
+    expect(editsEl.textContent).toContain("Old");
+    expect(editsEl.textContent).toContain("New");
+    expect(hist.getByTestId("persisted-sketch").querySelector("img")?.getAttribute("src")).toBe(posterUrl);
+  });
+
+  it("keeps default Loop cards zero-chrome and delivers structured Refine/Rethink + critique chips with blank reason", async () => {
+    const slot = mount("loop", [compare]);
+    const card = await slot.findByTestId("loop-card");
+    // 0px extra chrome on default Loop card, thumbnails stay inert.
+    expect(card.querySelector(".al-thumbnail")?.hasAttribute("inert")).toBe(true);
+    expect(slot.queryByTestId("redirect-drawer")).toBeNull();
+    expect(slot.queryByRole("button", { name: "Refine" })).toBeNull();
+    expect(slot.queryByRole("button", { name: "Rethink from scratch" })).toBeNull();
+    expect(slot.queryByRole("button", { name: "Too wordy" })).toBeNull();
+    expect(slot.queryByRole("button", { name: "Sketch / paste" })).toBeNull();
+
+    // Open None of these -> structured redirect drawer appears.
+    fireEvent.click(button("None of these"));
+    const drawer = slot.getByTestId("redirect-drawer");
+    expect((button(/Send redirect/) as HTMLButtonElement).disabled).toBe(true);
+    for (const label of ["Too wordy", "Too busy", "Wrong tone", "Off-brand", "AI slop", "Too generic"]) {
+      expect(within(drawer).getByRole("button", { name: label })).toBeTruthy();
+    }
+
+    // Toggle Refine on, cancel with X, reopen to confirm draft state reset cleanly.
+    fireEvent.click(within(drawer).getByRole("button", { name: "Refine" }));
+    expect((button(/Send redirect/) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button("Close editor"));
+    expect(slot.queryByTestId("redirect-drawer")).toBeNull();
+
+    // Reopen via keyboard X, pick Rethink from scratch + 2 chips, submit with blank reason.
+    key("x");
+    const reopened = slot.getByTestId("redirect-drawer");
+    expect(within(reopened).getByRole("button", { name: "Refine" }).getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(within(reopened).getByRole("button", { name: "Rethink from scratch" }));
+    fireEvent.click(within(reopened).getByRole("button", { name: "Too wordy" }));
+    fireEvent.click(within(reopened).getByRole("button", { name: "Off-brand" }));
+    expect((button(/Send redirect/) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button(/Send redirect/));
+    await waitFor(() => expect(calls(slot, "reject")[0]).toMatchObject({
+      id: compare.id,
+      reason: "",
+      direction: "rethink",
+      tags: ["too_wordy", "off_brand"],
+      close: false,
+    }));
+  });
+
+  it("supports Draw canvas mode in Inspect, Sketchpad Undo/attach/remove, and direct image paste in None of these", async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(samplePng);
+    const slot = mount("loop", [compare]);
+    await slot.findByTestId("loop-card");
+
+    // Open Inspect -> Draw mode, draw stroke, Undo disables attach, draw again, Attach sketch, then Remove & re-attach.
+    key("f");
+    const dialog = await screen.findByTestId("artifact-fullscreen");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Draw" }));
+    const pad = within(dialog).getByTestId("sketchpad");
+    const canvas = within(pad).getByLabelText("Sketch canvas");
+    const attachBtn = within(pad).getByRole("button", { name: "Attach sketch" }) as HTMLButtonElement;
+    expect(attachBtn.disabled).toBe(true);
+
+    fireEvent.pointerDown(canvas, { button: 0, clientX: 20, clientY: 20, pointerId: 1 });
+    fireEvent.pointerMove(canvas, { button: 0, clientX: 80, clientY: 60, pointerId: 1 });
+    fireEvent.pointerUp(canvas, { button: 0, clientX: 80, clientY: 60, pointerId: 1 });
+    expect(attachBtn.disabled).toBe(false);
+
+    fireEvent.click(within(pad).getByRole("button", { name: "Undo" }));
+    expect(attachBtn.disabled).toBe(true);
+
+    fireEvent.pointerDown(canvas, { button: 0, clientX: 15, clientY: 15, pointerId: 2 });
+    fireEvent.pointerUp(canvas, { button: 0, clientX: 15, clientY: 15, pointerId: 2 });
+    fireEvent.click(attachBtn);
+
+    const chip = within(dialog).getByTestId("sketch-chip");
+    expect(chip.textContent).toContain("Sketch attached");
+    fireEvent.click(button("Close full screen"));
+    expect(slot.getByTestId("sketch-chip")).toBeTruthy();
+
+    // Remove clears sketchDataUri.
+    fireEvent.click(within(slot.getByTestId("sketch-chip")).getByRole("button", { name: "Remove" }));
+    expect(slot.queryByTestId("sketch-chip")).toBeNull();
+
+    // Open None of these and paste a PNG screenshot directly onto the reject drawer.
+    fireEvent.click(button("None of these"));
+    const form = slot.getByTestId("redirect-drawer").closest("form")!;
+    const pngBytes = Uint8Array.from(atob(samplePng.split(",")[1]), c => c.charCodeAt(0));
+    const file = new File([pngBytes], "mock.png", { type: "image/png" });
+    fireEvent.paste(form, {
+      clipboardData: { items: [{ type: "image/png", getAsFile: () => file }], files: [file] },
+    });
+    await slot.findByTestId("sketch-chip");
+    expect((button(/Send redirect/) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button(/Send redirect/));
+    await waitFor(() => expect(calls(slot, "reject")[0]).toMatchObject({
+      id: compare.id,
+      reason: "",
+      sketchDataUri: samplePng,
+      close: false,
+    }));
+  });
+
+  it("opens Sketchpad dialog from Sketch / paste, blocks >5 MiB uploads, and delivers copyEdits + sketch in decide and sendComments", async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(samplePng);
+    localStorage.setItem("loop-test:one-click", "false");
+
+    // 1) Sketch / paste dialog + oversized image guard + decide with sketchDataUri.
+    const slot = mount("loop", [compare]);
+    await slot.findByTestId("loop-card");
+    fireEvent.click(button("None of these"));
+    fireEvent.click(button("Sketch / paste"));
+    const sketchDialog = await screen.findByTestId("sketch-dialog");
+    const uploadInput = within(sketchDialog).getByLabelText("Upload image") as HTMLInputElement;
+    const huge = new File([new Uint8Array(5 * 1024 * 1024 + 16)], "huge.png", { type: "image/png" });
+    fireEvent.change(uploadInput, { target: { files: [huge] } });
+    expect((await within(sketchDialog).findByRole("alert")).textContent).toContain("5 MiB limit");
+
+    // Empty clipboard shows plain actionable copy.
+    Object.defineProperty(navigator, "clipboard", {
+      value: { read: vi.fn(async () => []) },
+      configurable: true,
+    });
+    fireEvent.click(within(sketchDialog).getByRole("button", { name: "Paste" }));
+    expect((await within(sketchDialog).findByRole("status")).textContent).toBe("Copy an image first, then paste it here.");
+
+    const canvas = within(sketchDialog).getByLabelText("Sketch canvas");
+    fireEvent.pointerDown(canvas, { button: 0, clientX: 10, clientY: 10, pointerId: 1 });
+    fireEvent.pointerUp(canvas, { button: 0, clientX: 10, clientY: 10, pointerId: 1 });
+    fireEvent.click(within(sketchDialog).getByRole("button", { name: "Attach sketch" }));
+    expect(screen.queryByTestId("sketch-dialog")).toBeNull();
+    expect(slot.getByTestId("sketch-chip")).toBeTruthy();
+
+    // Cancel reject drawer, keep sketch attached, hide attachment bar during Ask, then pick Option A.
+    fireEvent.click(button("Close editor"));
+    fireEvent.click(button("Ask"));
+    expect(slot.queryByTestId("sketch-chip")).toBeNull();
+    expect(slot.queryByTestId("draft-attachments")).toBeNull();
+    fireEvent.click(button("Close editor"));
+    expect(slot.getByTestId("sketch-chip")).toBeTruthy();
+    fireEvent.click(slot.getByTestId("option-A"));
+    fireEvent.click(button(/Go with A/));
+    await waitFor(() => expect(calls(slot, "decide")[0]).toMatchObject({
+      id: compare.id,
+      optionId: "choice-0",
+      sketchDataUri: samplePng,
+    }));
+    slot.lifecycle.unmount();
+
+    // 2) sendComments from Inspect delivers both copyEdits and sketchDataUri.
+    const inspectSlot = mount("decision/cover", [compare]);
+    const dialog = await screen.findByTestId("artifact-fullscreen");
+    const frame = dialog.querySelector("iframe") as HTMLIFrameElement;
+    emitCopyEdit(frame, "headline", "Headline", "Before", "After");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Draw" }));
+    const drawCanvas = within(dialog).getByLabelText("Sketch canvas");
+    fireEvent.pointerDown(drawCanvas, { button: 0, clientX: 12, clientY: 12, pointerId: 3 });
+    fireEvent.pointerUp(drawCanvas, { button: 0, clientX: 12, clientY: 12, pointerId: 3 });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Attach sketch" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Comments (0)" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Send feedback to cover-design/ }));
+    await waitFor(() => expect(calls(inspectSlot, "sendComments")[0]).toMatchObject({
+      decisionId: compare.id,
+      copyEdits: [{ optionId: "choice-1", slotId: "headline", label: "Headline", before: "Before", after: "After" }],
+      sketchDataUri: samplePng,
+    }));
+  });
+
+  it("routes oversized (>64 KiB) pending blocking submissions through decide RPC instead of dropping attachments", async () => {
+    const bigPng = "data:image/png;base64," + "A".repeat(70_000);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(bigPng);
+    const blockingDecision = decision({ mode: "blocking", sourceKind: "native_blocking" });
+    const interaction = {
+      id: "form-big", threadId: "thread-1", title: blockingDecision.subject, createdAt: now,
+      expiresAt: null, payload: { decisionId: blockingDecision.id },
+    };
+    const submit = vi.fn(async () => {});
+    const cancel = vi.fn(async () => {});
+    const slot = renderSlot(pending, { interaction, submit, cancel }, host([blockingDecision]));
+    await slot.findByTestId("loop-card");
+
+    // Attach an >64 KiB sketch via Inspect Draw mode on the pending card.
+    fireEvent.click(slot.getByRole("button", { name: "Inspect Tin label" }));
+    const dialog = await screen.findByTestId("artifact-fullscreen");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Draw" }));
+    const canvas = within(dialog).getByLabelText("Sketch canvas");
+    fireEvent.pointerDown(canvas, { button: 0, clientX: 10, clientY: 10, pointerId: 1 });
+    fireEvent.pointerUp(canvas, { button: 0, clientX: 10, clientY: 10, pointerId: 1 });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Attach sketch" }));
+    fireEvent.click(button("Close full screen"));
+    expect(slot.getByTestId("sketch-chip")).toBeTruthy();
+
+    // Submitting routes through decide RPC so the 70 KiB sketch is never silently dropped.
+    fireEvent.click(button(/Go with A/));
+    await waitFor(() => expect(calls(slot, "decide")).toEqual([expect.objectContaining({
+      id: blockingDecision.id,
+      optionId: "choice-0",
+      sketchDataUri: bigPng,
+    })]));
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("labels Inspect actions Save feedback / Save N comments for threadless CLI decisions and accounts for base64 padding at 5 MiB", async () => {
+    // Exact 5 MiB (5,242,880 bytes -> 1 '=' pad), 5 MiB - 1 (2 '=' pad), and 5 MiB + 1 (0 pad).
+    const base64For = (bytes: number) => {
+      const quads = Math.ceil(bytes / 3);
+      const rem = bytes % 3;
+      const pad = rem === 0 ? "" : rem === 1 ? "==" : "=";
+      return "data:image/png;base64," + "A".repeat(quads * 4 - pad.length) + pad;
+    };
+    expect(dataUriBytes(base64For(MAX_SKETCH_BYTES - 1))).toBe(MAX_SKETCH_BYTES - 1);
+    expect(dataUriBytes(base64For(MAX_SKETCH_BYTES))).toBe(MAX_SKETCH_BYTES);
+    expect(dataUriBytes(base64For(MAX_SKETCH_BYTES + 1))).toBe(MAX_SKETCH_BYTES + 1);
+
+    const cliDecision = decision({ id: "cli-1", threadId: null, memberAddress: null, agentName: "CLI" });
+    const slot = mount("decision/cli-1", [cliDecision]);
+    const dialog = await screen.findByTestId("artifact-fullscreen");
+    const frame = dialog.querySelector("iframe") as HTMLIFrameElement;
+    emitCopyEdit(frame, "hero", "Hero", "Before", "After");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Comments (0)" }));
+    expect(within(dialog).getByRole("button", { name: /Save feedback/ })).toBeTruthy();
+    expect(within(dialog).queryByRole("button", { name: /Send feedback to CLI/ })).toBeNull();
+    slot.lifecycle.unmount();
+
+    const cliWithPin = decision({
+      id: "cli-2", threadId: null, memberAddress: null, agentName: "CLI",
+      commentPins: [pin], commentPinCount: 1,
+    });
+    const pinSlot = mount("decision/cli-2", [cliWithPin]);
+    const pinDialog = await screen.findByTestId("artifact-fullscreen");
+    fireEvent.click(within(pinDialog).getByRole("button", { name: "Comments (1)" }));
+    expect(within(pinDialog).getByRole("button", { name: /Save 1 comment/ })).toBeTruthy();
+    expect(within(pinDialog).queryByRole("button", { name: /Send 1 comment to CLI/ })).toBeNull();
+    // Adding a copy edit alongside existing pins switches the label to Save feedback / Send feedback.
+    emitCopyEdit(pinDialog.querySelector("iframe") as HTMLIFrameElement, "hero", "Hero", "Old", "New");
+    expect(within(pinDialog).getByRole("button", { name: /Save feedback/ })).toBeTruthy();
+    expect(within(pinDialog).queryByRole("button", { name: /Save 1 comment/ })).toBeNull();
+    pinSlot.lifecycle.unmount();
+
+    const combinedSlot = mount("decision/cover", [decision({ commentPins: [pin], commentPinCount: 1 })]);
+    const combinedDialog = await screen.findByTestId("artifact-fullscreen");
+    fireEvent.click(within(combinedDialog).getByRole("button", { name: "Comments (1)" }));
+    expect(within(combinedDialog).getByRole("button", { name: /Send 1 comment to cover-design/ })).toBeTruthy();
+    emitCopyEdit(combinedDialog.querySelector("iframe") as HTMLIFrameElement, "hero", "Hero", "Old", "New");
+    expect(within(combinedDialog).getByRole("button", { name: /Send feedback to cover-design/ })).toBeTruthy();
+    combinedSlot.lifecycle.unmount();
+
+    // Crew merge without threadId/memberAddress still reports delivered receipt (never Saved locally).
+    localStorage.setItem("loop-test:one-click", "false");
+    const crewMerge = decision({
+      id: "merge-1", sourceKind: "crew_merge", sourceRef: "m-1",
+      threadId: null, memberAddress: null, agentName: "release-crew",
+    });
+    const mergeSlot = mount("loop", [crewMerge], {
+      decide: () => ({
+        decision: { ...crewMerge, status: "decided" as const },
+        delivery: { status: "delivered" as const, channel: "crew_merge", detail: null },
+        toastMessage: "✓ Sent to release-crew",
+      }),
+    });
+    await mergeSlot.findByTestId("option-A");
+    fireEvent.click(button(/Go with B/));
+    await waitFor(() => expect(mergeSlot.getByTestId("loop-card").textContent).toBe("✓ Sent to release-crew"));
+    mergeSlot.lifecycle.unmount();
+
+    // Receipt distinguishes saved-locally (delivery.status === "none"), queued, pending, and abbreviated Crew delivery.
+    const localSlot = mount("loop", [cliDecision], {
+      decide: ({ id }) => ({
+        decision: { ...cliDecision, id, status: "decided" as const },
+        delivery: { status: "none" as const, channel: null, detail: "Saved locally." },
+        toastMessage: "Saved #118",
+      }),
+    });
+    await localSlot.findByTestId("option-A");
+    fireEvent.click(button(/Go with B/));
+    await waitFor(() => expect(localSlot.getByTestId("loop-card").textContent).toBe("✓ Saved locally"));
+    localSlot.lifecycle.unmount();
+
+    const queuedSlot = mount("loop", [compare], {
+      decide: () => ({
+        decision: { ...compare, status: "decided" as const },
+        delivery: { status: "delivered" as const, channel: "thread", detail: "queued" },
+        toastMessage: "✓ Queued for cover-design",
+      }),
+    });
+    await queuedSlot.findByTestId("option-A");
+    fireEvent.click(button(/Go with B/));
+    await waitFor(() => expect(queuedSlot.getByTestId("loop-card").textContent).toBe("✓ Queued for cover-design"));
+    queuedSlot.lifecycle.unmount();
+
+    const queuedTruncSlot = mount("loop", [compare], {
+      decide: () => ({
+        decision: { ...compare, status: "decided" as const },
+        delivery: { status: "delivered" as const, channel: "thread", detail: "queued:truncated" },
+        toastMessage: "✓ Sent to cover-design",
+      }),
+    });
+    await queuedTruncSlot.findByTestId("option-A");
+    fireEvent.click(button(/Go with B/));
+    await waitFor(() => expect(queuedTruncSlot.getByTestId("loop-card").textContent)
+      .toBe("✓ Queued abbreviated feedback for cover-design (full details saved)"));
+    queuedTruncSlot.lifecycle.unmount();
+
+    // Partial-success bridged approval/answer failure preserves exact allowlisted server detail,
+    // while arbitrary Approval/Answer error text falls back to generic failure text.
+    const partialFailSlot = mount("loop", [compare], {
+      decide: () => ({
+        decision: { ...compare, status: "decided" as const },
+        delivery: { status: "failed" as const, channel: "interaction", detail: "Approval recorded. Feedback delivery failed." },
+        toastMessage: "Approval recorded. Feedback delivery failed.",
+      }),
+    });
+    await partialFailSlot.findByTestId("option-A");
+    fireEvent.click(button(/Go with B/));
+    expect((await partialFailSlot.findByRole("alert")).textContent).toContain("Approval recorded. Feedback delivery failed.");
+    expect(toast.error).toHaveBeenCalledWith("Approval recorded. Feedback delivery failed.", expect.objectContaining({ position: "top-center" }));
+    partialFailSlot.lifecycle.unmount();
+
+    const denialFailSlot = mount("loop", [compare], {
+      decide: () => ({
+        decision: { ...compare, status: "decided" as const },
+        delivery: { status: "failed" as const, channel: "interaction", detail: "Denial recorded. Feedback delivery failed." },
+        toastMessage: "Denial recorded. Feedback delivery failed.",
+      }),
+    });
+    await denialFailSlot.findByTestId("option-A");
+    fireEvent.click(button(/Go with B/));
+    expect((await denialFailSlot.findByRole("alert")).textContent).toContain("Denial recorded. Feedback delivery failed.");
+    expect(toast.error).toHaveBeenCalledWith("Denial recorded. Feedback delivery failed.", expect.objectContaining({ position: "top-center" }));
+    denialFailSlot.lifecycle.unmount();
+
+    const rawApprovalErrSlot = mount("loop", [compare], {
+      decide: () => ({
+        decision: { ...compare, status: "decided" as const },
+        delivery: { status: "failed" as const, channel: "interaction", detail: "Approval failed while opening private file" },
+        toastMessage: "Delivery failed",
+      }),
+    });
+    await rawApprovalErrSlot.findByTestId("option-A");
+    fireEvent.click(button(/Go with B/));
+    const rawAlert = await rawApprovalErrSlot.findByRole("alert");
+    expect(rawAlert.textContent).toContain("Saved, but delivery to cover-design failed.");
+    expect(rawAlert.textContent).not.toContain("Approval failed while opening");
+    rawApprovalErrSlot.lifecycle.unmount();
+
+    const truncatedSlot = mount("loop", [compare], {
+      decide: () => ({
+        decision: { ...compare, status: "decided" as const },
+        delivery: { status: "delivered" as const, channel: "crew", detail: "truncated" },
+        toastMessage: "✓ Sent to cover-design · back at work",
+      }),
+    });
+    await truncatedSlot.findByTestId("option-A");
+    fireEvent.click(button(/Go with B/));
+    await waitFor(() => expect(truncatedSlot.getByTestId("loop-card").textContent)
+      .toBe("✓ Sent abbreviated feedback to cover-design (full details saved)"));
+    truncatedSlot.lifecycle.unmount();
+
+    const pendingSlot = mount("loop", [compare], {
+      decide: () => ({
+        decision: { ...compare, status: "decided" as const },
+        delivery: { status: "pending" as const, channel: "interaction", detail: null },
+        toastMessage: "Sending #118",
+      }),
+    });
+    await pendingSlot.findByTestId("option-A");
+    fireEvent.click(button(/Go with B/));
+    await waitFor(() => expect(pendingSlot.getByTestId("loop-card").textContent)
+      .toBe("✓ Sending to cover-design"));
+    pendingSlot.lifecycle.unmount();
+
+    // Copy edit caps: warn without evicting existing 50 edits, and warn on >4,000-char edits.
+    const capSlot = mount("decision/cover", [compare]);
+    const capDialog = await screen.findByTestId("artifact-fullscreen");
+    const capFrame = capDialog.querySelector("iframe") as HTMLIFrameElement;
+    emitCopyEdit(capFrame, "long", "Long", "Before", "x".repeat(4001));
+    expect(toast.error).toHaveBeenCalledWith("Copy edits are limited to 4,000 characters.", { position: "top-center" });
+    expect(within(capDialog).queryByTestId("copy-edits-strip")).toBeNull();
+    for (let i = 1; i <= 50; i++) {
+      emitCopyEdit(capFrame, `slot-${i}`, `Slot ${i}`, `Old ${i}`, `New ${i}`);
+    }
+    expect(within(capDialog).getByTestId("copy-edits-strip").textContent).toContain("Copy edits (50)");
+    emitCopyEdit(capFrame, "slot-51", "Slot 51", "Old 51", "New 51");
+    expect(toast.error).toHaveBeenCalledWith("Limit of 50 copy edits per decision reached.", { position: "top-center" });
+    const capStrip = within(capDialog).getByTestId("copy-edits-strip");
+    expect(capStrip.textContent).toContain("Copy edits (50)");
+    expect(capStrip.textContent).toContain("Old 1");
+    expect(capStrip.textContent).not.toContain("Old 51");
+  });
+
+  it("queries getProjectPreviewTheme and injects #bb-project-theme into HTML previews", async () => {
+    const slot = mount("loop", [stage], {
+      getProjectPreviewTheme: ({ projectId }) => ({
+        projectId,
+        lightCss: "--background:#faf8f5;--accent:#1d4ed8;",
+        darkCss: "--background:#101012;--accent:#93c5fd;",
+        customCss: "h1{letter-spacing:-0.02em}",
+        source: "file",
+      }),
+    });
+    await slot.findByTestId("loop-card");
+    await waitFor(() => expect(calls(slot, "getProjectPreviewTheme")).toEqual([{ projectId: stage.projectId }]));
+    await waitFor(() => {
+      const iframe = slot.container.querySelector("iframe") as HTMLIFrameElement;
+      expect(iframe.srcdoc).toContain('<style id="bb-project-theme">');
+      expect(iframe.srcdoc).toContain("html:not(.dark){--background:#faf8f5;--accent:#1d4ed8;}");
+      expect(iframe.srcdoc).toContain("html.dark{--background:#101012;--accent:#93c5fd;}");
+      expect(iframe.srcdoc).toContain("h1{letter-spacing:-0.02em}");
+    });
   });
 });

@@ -12,6 +12,7 @@ Use `decision_request` by default whenever the tool is available and the next st
 Present every decision visually so the reviewer can scan and pick without reading a paragraph (one-click picking applies to 2-option Compare cards in Loop and the pop-up; 3-option Compare cards and Inbox require submit).
 
 - Default to 2 options (`A` vs `B`) whenever possible.
+- Diverge first: make Option A and Option B two distinct approaches rather than cosmetic tweaks of the same layout. If the reviewer sends a `rethink` redirect, drop the rejected layout and propose a new approach.
 - When the options are alternatives to look at, attach a `preview` to both Option A and Option B for side-by-side comparison in Compare view (stacking on narrow screens; split Inbox shows the selected option's preview).
 - A question about one film, picture or page (GO or NO GO, is it ready) carries it as `visual_artifact` and gives the options no previews. A film or picture on the card stays on the stage when an option's preview is of another kind.
 - Give each option a distinct `id`, a crisp `label`, a short distinct tradeoff `summary`, and `recommended: true` on your pick.
@@ -23,7 +24,7 @@ Present every decision visually so the reviewer can scan and pick without readin
 
 ### HTML/SVG UI mockup
 
-Use self-contained CSS and inline SVG with no external URLs, `<base>`, or redirect `<meta>` tags.
+Use self-contained CSS and inline SVG with no external URLs, `<base>`, or redirect `<meta>` tags. Tag editable text elements with `data-copy-slot="<id>"` (and optional `data-copy-label="<label>"`) so reviewers can edit wording inline in Inspect `Edit` mode and return whitespace-normalized `before -> after` wording diffs (up to 50 edits, 4,000 characters per side) with their pick. Style mockups with CSS variables (`var(--background)`, `var(--foreground)`, `var(--primary)`, `var(--card)`, `var(--border)`, `var(--radius)`), which inherit the project's `.bb/preview.json` design tokens when configured.
 
 ```json
 {
@@ -44,16 +45,16 @@ Use self-contained CSS and inline SVG with no external URLs, `<base>`, or redire
       "recommended": true,
       "preview": {
         "kind": "html",
-        "html": "<div style='font:14px system-ui;display:grid;place-items:center;height:160px;background:#faf8f5;color:#1f1d1a;border-radius:10px'><div style='text-align:center'><svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='#2d6a4f' stroke-width='2'><path d='M20 6 9 17l-5-5'/></svg><div style='font-weight:600;margin-top:6px'>All clear</div><button style='margin-top:8px;padding:4px 10px;border:1px solid #d6d1c9;border-radius:6px;background:#fff'>Open archive</button></div></div>"
+        "html": "<div style='font:14px system-ui;display:grid;place-items:center;height:160px;background:var(--background,#faf8f5);color:var(--foreground,#1f1d1a);border-radius:var(--radius,10px)'><div style='text-align:center'><svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='var(--primary,#2d6a4f)' stroke-width='2'><path d='M20 6 9 17l-5-5'/></svg><div data-copy-slot='title' data-copy-label='Heading' style='font-weight:600;margin-top:6px'>All clear</div><button data-copy-slot='cta' data-copy-label='Primary CTA' style='margin-top:8px;padding:4px 10px;border:1px solid var(--border,#d6d1c9);border-radius:6px;background:var(--card,#fff);color:inherit'>Open archive</button></div></div>"
       }
     },
     {
       "id": "split",
       "label": "Inline bar",
-      "summary": "Compact height and keeps recent history visible.",
+      "summary": "Uses less space and keeps recent history visible.",
       "preview": {
         "kind": "html",
-        "html": "<div style='font:14px system-ui;padding:16px;background:#faf8f5;color:#1f1d1a;border-radius:10px'><div style='display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:#fff;border:1px solid #d6d1c9;border-radius:8px'><strong>All clear</strong><button style='padding:4px 10px;border:1px solid #d6d1c9;border-radius:6px;background:#f4f1ec'>Open archive</button></div><div style='margin-top:10px;color:#6b655c;font-size:12px'>Last resolved 12m ago</div></div>"
+        "html": "<div style='font:14px system-ui;padding:16px;background:var(--background,#faf8f5);color:var(--foreground,#1f1d1a);border-radius:var(--radius,10px)'><div style='display:flex;justify-content:space-between;align-items:center;padding:10px 12px;background:var(--card,#fff);border:1px solid var(--border,#d6d1c9);border-radius:8px'><strong data-copy-slot='title' data-copy-label='Heading'>All clear</strong><button data-copy-slot='cta' data-copy-label='Primary CTA' style='padding:4px 10px;border:1px solid var(--border,#d6d1c9);border-radius:6px;background:var(--background,#f4f1ec);color:inherit'>Open archive</button></div><div data-copy-slot='meta' style='margin-top:10px;opacity:0.7;font-size:12px'>Last resolved 12m ago</div></div>"
       }
     }
   ],
@@ -209,7 +210,7 @@ When the choice depends on a film, cut, or recording, send the video itself as `
 }
 ```
 
-A `path` must be absolute and on the machine that runs BB's server. Agent Loop copies the file once (MP4, MOV, or WebM, up to 4 GiB) and refuses when the copy would leave less than 20 GiB free. If the file is elsewhere or the disk is short, pass `url` instead (HTTP/HTTPS or `/api/v1/plugins/`). When a newer cut replaces the card, withdraw the old one with `decision_withdraw` and a reason.
+A `path` must be absolute and on the machine that runs BB's server. Agent Loop ingests the file once (MP4, MOV, or WebM, up to 4 GiB): it requires at least 256 MiB free before attempting `cp -c` (which on macOS can silently fall back to a regular copy when cloning is unavailable), and applies the 20 GiB free-space floor only if `cp -c` fails and Agent Loop runs its explicit fallback copy. If the file is elsewhere or the disk is short, pass `url` instead (HTTP/HTTPS or `/api/v1/plugins/`). When a newer cut replaces the card, withdraw the old one with `decision_withdraw` and a reason.
 
 ## Field reference
 
@@ -224,7 +225,7 @@ A `path` must be absolute and on the machine that runs BB's server. Agent Loop c
 
 ## Act on the answer
 
-Check `decision_status` with `{"decision_id":"#14"}` or filter recent cards with `{"status":"open","limit":5}` (max 10). Read the note and pinned comments with the choice. A reversal supersedes the earlier choice. Switch to `reversed_to_option_id` immediately and follow `reversal_message`.
+Check `decision_status` with `{"decision_id":"#14"}` or filter recent cards with `{"status":"open","limit":5}` (max 10). Read the note, pinned comments, `copy_edits` (`before -> after` wording diffs), `redirect_direction` (`refine` or `rethink`), `critique_tags`, and attached sketch image (`sketch_url` and image content parts) returned with the response, and apply the returned copy edits and sketch redlines in your next pass. Tool results are bounded: `decision_status` caps `copy_edits` at 20 items (500 characters per `before` and `after`), unresolved `pins` at 5 items (240 characters per pin), `note` at 500 characters, `summary` at 500 characters, `reversal_message` at 1,000 characters, and attached sketch images at up to 3 distinct sketches totaling 10 MiB across returned cards. On blocking `decision_request`, expired responses return the receipt, `fallback_option_id`, and expiry instructions while omitting unresolved pins; non-expired JSON responses up to 64 KiB include full unresolved pins and copy edits, while larger JSON responses shorten unresolved pins and copy edits, preserve `note`, and include `full_comments` (`bb loop show <id> --json`), with image parts bounded separately. Run `bb loop show <id> --json` whenever you need omitted or full untruncated feedback (edits, pins, notes, summaries, or reversal details). When `redirect_direction` is `rethink`, drop the rejected layout and propose a new approach instead of tweaking the same one. A reversal supersedes the earlier choice. Switch to `reversed_to_option_id` immediately and follow `reversal_message`.
 
 After expiry, proceed with your best judgment and immediately call `decision_update_expired`. The human can inspect your choice and reverse it to another listed option.
 
@@ -239,7 +240,7 @@ After expiry, proceed with your best judgment and immediately call `decision_upd
 
 For a different approach, replace `chosen_option_id` with `custom_choice_label`. Include exactly one. The updated `artifact` is optional.
 
-If an open card no longer applies, call `decision_withdraw` with `{"decision_id":"#14","reason":"Sent a newer cut"}`. Only the thread or crew seat that asked can withdraw it. The card leaves Needs you, the reason is recorded, and no option is chosen.
+If an `open` or `in_progress` native decision (`decision_request` or `bb loop ask`) no longer applies, call `decision_withdraw` with `{"decision_id":"#14","reason":"Sent a newer cut"}`. Only the thread or crew seat that asked can withdraw it; threadless decisions created outside a thread can be withdrawn from a terminal via `bb loop withdraw` without an originating thread or crew seat. The card leaves the active queue, moves to withdrawn history with the recorded reason, and records no choice.
 
 ## Use the CLI
 

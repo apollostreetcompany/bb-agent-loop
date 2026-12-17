@@ -57,6 +57,12 @@ const glyphs: Record<IconName, ReactElement> = {
   </>,
   FileText: <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM13 2v7h7M8 13h8m-8 4h5" />,
   Bot: <><rect x="4" y="7" width="16" height="13" rx="3" /><path d="M12 7V3H9M4 13H2m18 0h2M9 12v3m6-3v3" /></>,
+  Pencil: <><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" /><path d="m15 5 4 4" /></>,
+  Type: <path d="M4 7V4h16v3M9 20h6M12 4v16" />,
+  Eraser: <path d="m7 21-4.3-4.3a2 2 0 0 1 0-2.8l9.9-9.9a2 2 0 0 1 2.8 0l5.3 5.3a2 2 0 0 1 0 2.8L13 20H7Zm4-14 6 6M22 21H7" />,
+  Trash2: <path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m5 5v6m4-6v6" />,
+  ImagePlus: <><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7M16 5h6m-3-3v6m-14 9 5-5 8 8" /><circle cx="9" cy="9" r="1.5" /></>,
+  Clipboard: <><rect x="8" y="2" width="8" height="4" rx="1" /><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" /></>,
 };
 
 export function Icon({ name, fallback = botIconName, ...props }: IconProps) {

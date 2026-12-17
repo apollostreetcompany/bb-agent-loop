@@ -148,6 +148,48 @@ export const commentPinInputSchema = z.object({
 });
 export type CommentPinInput = z.infer<typeof commentPinInputSchema>;
 
+export const copyEditDiffSchema = z.object({
+  optionId: z.string().max(64).nullable().default(null),
+  slotId: z.string().min(1).max(120),
+  label: z.string().min(1).max(120),
+  before: z.string().max(4000),
+  after: z.string().max(4000),
+});
+export type CopyEditDiff = z.infer<typeof copyEditDiffSchema>;
+
+export const redirectDirectionSchema = z.enum(["refine", "rethink"]);
+export type RedirectDirection = z.infer<typeof redirectDirectionSchema>;
+
+export const critiqueTagSchema = z.enum([
+  "too_wordy",
+  "too_busy",
+  "wrong_tone",
+  "off_brand",
+  "ai_slop",
+  "too_generic",
+]);
+export type CritiqueTag = z.infer<typeof critiqueTagSchema>;
+
+export const CRITIQUE_TAG_LABELS: Record<CritiqueTag, string> = {
+  too_wordy: "Too wordy",
+  too_busy: "Too busy",
+  wrong_tone: "Wrong tone",
+  off_brand: "Off-brand",
+  ai_slop: "AI slop",
+  too_generic: "Too generic",
+};
+
+export const sketchDataUriSchema = z.string().max(7_000_000);
+
+export const projectPreviewThemeSchema = z.object({
+  projectId: z.string(),
+  lightCss: z.string(),
+  darkCss: z.string(),
+  customCss: z.string(),
+  source: z.enum(["file", "none"]),
+});
+export type ProjectPreviewTheme = z.infer<typeof projectPreviewThemeSchema>;
+
 export const decisionEventSchema = z.object({
   id: z.string(),
   decisionId: z.string(),
@@ -253,6 +295,8 @@ export const decisionDetailSchema = decisionSummarySchema.extend({
   fallbackOptionId: z.string().nullable(),
   humanNote: z.string().nullable(),
   commentPins: z.array(commentPinSchema),
+  copyEdits: z.array(copyEditDiffSchema).default([]),
+  sketchUrl: z.string().nullable().default(null),
   agentUpdateArtifact: visualArtifactSchema.nullable(),
   events: z.array(decisionEventSchema),
   deliveryError: z.string().nullable(),
@@ -409,6 +453,8 @@ export const TAGS = {
   decision: (id: string) => `decision:${id}`,
   healthAll: "health:all",
   healthProject: (projectId: string) => `health:${projectId}`,
+  previewThemeAll: "preview-theme:all",
+  previewTheme: (projectId: string) => `preview-theme:${projectId}`,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -460,13 +506,15 @@ export const rpcContract = defineRpcContract({
   },
 
   decide: {
-    experimental_description: "Commit a human option pick (+ optional note & pins) and deliver to agent/seat.",
+    experimental_description: "Commit a human option pick (+ optional note, pins, copy edits, & sketch) and deliver to agent/seat.",
     input: z.object({
       id: z.string().min(1).max(64),
       optionId: z.string().min(1).max(64),
       note: z.string().max(4000).optional(),
       customLabel: z.string().max(200).optional(),
       commentPins: z.array(commentPinInputSchema).max(50).optional(),
+      copyEdits: z.array(copyEditDiffSchema).max(50).optional(),
+      sketchDataUri: sketchDataUriSchema.optional(),
       clientMutationId: z.string().max(64).optional(),
     }),
     output: z.object({
@@ -496,7 +544,11 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       id: z.string().min(1).max(64),
       reason: z.string().max(4000).optional(),
+      direction: redirectDirectionSchema.optional(),
+      tags: z.array(critiqueTagSchema).max(6).optional(),
       commentPins: z.array(commentPinInputSchema).max(50).optional(),
+      copyEdits: z.array(copyEditDiffSchema).max(50).optional(),
+      sketchDataUri: sketchDataUriSchema.optional(),
       close: z.boolean().default(false),
       clientMutationId: z.string().max(64).optional(),
     }),
@@ -540,10 +592,12 @@ export const rpcContract = defineRpcContract({
   },
 
   sendComments: {
-    experimental_description: "Send all unresolved pinned comments to the agent and move card to In progress.",
+    experimental_description: "Send unresolved pinned comments, copy edits, or a sketch to the agent and move card to In progress.",
     input: z.object({
       decisionId: z.string().min(1).max(64),
       note: z.string().max(4000).optional(),
+      copyEdits: z.array(copyEditDiffSchema).max(50).optional(),
+      sketchDataUri: sketchDataUriSchema.optional(),
     }),
     output: z.object({
       decision: decisionDetailSchema,
@@ -644,6 +698,13 @@ export const rpcContract = defineRpcContract({
       key: z.string().min(1).max(80),
     }),
     output: z.object({ ok: z.literal(true) }),
+  },
+
+  getProjectPreviewTheme: {
+    experimental_description: "Load optional per-project preview design tokens and CSS files stored inside the project folder from .bb/preview.json.",
+    input: z.object({ projectId: z.string().min(1) }),
+    output: projectPreviewThemeSchema,
+    tags: (input) => [TAGS.previewThemeAll, TAGS.previewTheme(input.projectId)],
   },
 
   syncNow: {

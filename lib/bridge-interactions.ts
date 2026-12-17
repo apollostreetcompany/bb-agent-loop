@@ -1,5 +1,6 @@
 import type { BbPluginApi, PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { sanitizePublicError } from "./artifacts";
 import type { createCrewBridge } from "./bridge-crew";
 import {
   decisionOptionSchema, type ConversationAnchor, type DecisionOption, type VisualArtifact,
@@ -454,9 +455,13 @@ export function createInteractionBridge(bb: BbPluginApi, store: DecisionStore, c
     if (decision.threadId !== thread.id || decision.projectId !== thread.projectId) return 0;
     if (decision.status === "decided" && decision.deliveryStatus === "pending" && decision.selectedOptionId) {
       if (!interrupted && interaction.status !== "resolved") return 0;
+      const fallback = "The provider interrupted the answer.";
+      const detail = interrupted
+        ? (interaction.statusReason ? sanitizePublicError(new Error(interaction.statusReason), fallback) : fallback)
+        : null;
       store.setDeliveryStatus(decision.id, {
         channel: "interaction", status: interrupted ? "failed" : "delivered",
-        detail: interrupted ? interaction.statusReason || "The provider interrupted the answer." : null,
+        detail,
       }, timedOut ? "expired" : undefined);
       return 1;
     }

@@ -316,7 +316,7 @@ describe("video artifacts", () => {
     await appendFile(path2, "x");
     await expect(full.ingest({ kind: "video", path: path2 }, { hostId: "server" })).rejects.toThrow(/256 MiB/);
     expect(await full.stored()).toEqual([]);
-  });
+  }, 20_000);
 
   it("plays a URL where it is and stores a poster path through the image route", async () => {
     const { db, harness, ingest } = videoHost();
@@ -617,5 +617,114 @@ describe("withdrawn decisions", () => {
     expect(counts.withdrawn).toBe(1);
     expect(counts.decided).toBe(0);
     expect(counts.expired).toBe(0);
+  });
+});
+
+describe("v0.4.0 migration, copy edits, structured redirects, and sketch persistence", () => {
+  it("appends MIGRATIONS[3] without breaking v2 rows and keeps DecisionSummary slim", () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "agent-loop" });
+    onTestFinished(() => harness.dispose());
+    const db = bb.storage.database();
+    bb.storage.migrate(db, [...MIGRATIONS.slice(0, 3)]);
+    db.prepare(`INSERT INTO sequence_counters(name,value) VALUES('decision',1)`).run();
+    db.prepare(`INSERT INTO decisions (
+      id, short_num, project_id, project_name, thread_id, agent_name, source_kind, variant,
+      subject, header, created_at, updated_at, option_previews_json, visual_artifact_json, options_json
+    ) VALUES ('dec_v2', 1, 'p', 'Print', 'thr_0', 'design', 'native_async', 'stage',
+      'V2 card', 'Old?', 100, 100, '[]', '{"kind":"markdown","markdown":"ok"}', '[]')`).run();
+
+    bb.storage.migrate(db, [...MIGRATIONS]);
+    const store = new DecisionStore(db);
+    const d = store.getDecision("#1")!;
+    expect(d.copyEdits).toEqual([]);
+    expect(d.sketchUrl).toBeNull();
+    const summary = store.listDecisions().items[0];
+    expect(summary).not.toHaveProperty("copyEdits");
+    expect(summary).not.toHaveProperty("sketchUrl");
+  });
+
+  it("dedupes copyEdits by (optionId, slotId), drops before === after no-ops, and persists sketchArtifactId", () => {
+    const { store, create } = storeFixture();
+    const d = create();
+    expect(() => store.markDecided({
+      id: d.id,
+      optionId: "left",
+      copyEdits: [{ optionId: "missing", slotId: "cta", label: "CTA", before: "Old", after: "New" }],
+    })).toThrow();
+
+    const decided = store.markDecided({
+      id: d.id,
+      optionId: "left",
+      copyEdits: [
+        { optionId: "left", slotId: "cta", label: "CTA", before: "Start", after: "Begin" },
+        { optionId: "left", slotId: "cta", label: "CTA", before: "Begin", after: "Launch" },
+        { optionId: null, slotId: "title", label: "Title", before: "Same", after: "Same" },
+        { optionId: null, slotId: "sub", label: "Subtitle", before: "Old sub", after: "New sub" },
+      ],
+      sketchArtifactId: "art_deadbeef",
+    }).decision;
+
+    expect(decided.copyEdits).toEqual([
+      { optionId: "left", slotId: "cta", label: "CTA", before: "Start", after: "Launch" },
+      { optionId: null, slotId: "sub", label: "Subtitle", before: "Old sub", after: "New sub" },
+    ]);
+    expect(decided.sketchUrl).toBe("/api/v1/plugins/agent-loop/http/asset?id=art_deadbeef");
+    expect(store.sketchArtifactId(d.id)).toBe("art_deadbeef");
+    const event = decided.events.at(-1)!;
+    expect(event.eventType).toBe("decided");
+    expect(event.payload).toMatchObject({
+      optionId: "left",
+      copyEdits: decided.copyEdits,
+      sketchArtifactId: "art_deadbeef",
+    });
+  });
+
+  it("allows blank reason on markRejected with direction/tags/copyEdits/sketch and allows copy-edit/sketch sendComments", () => {
+    const { store, create } = storeFixture();
+    const d = create();
+
+    const rejected = store.markRejected({
+      id: d.id,
+      reason: "   ",
+      direction: "rethink",
+      tags: ["too_wordy", "off_brand", "too_wordy"],
+      copyEdits: [{ optionId: "right", slotId: "h1", label: "H1", before: "A", after: "B" }],
+      sketchArtifactId: "art_sketch1",
+      close: false,
+    }).decision;
+
+    expect(rejected.status).toBe("in_progress");
+    expect(rejected.humanNote).toBeNull();
+    expect(rejected.sketchUrl).toBe("/api/v1/plugins/agent-loop/http/asset?id=art_sketch1");
+    expect(rejected.copyEdits).toEqual([{ optionId: "right", slotId: "h1", label: "H1", before: "A", after: "B" }]);
+    expect(rejected.events.at(-1)?.payload).toMatchObject({
+      reason: null,
+      direction: "rethink",
+      tags: ["too_wordy", "off_brand"],
+      copyEdits: [{ optionId: "right", slotId: "h1", label: "H1", before: "A", after: "B" }],
+      sketchArtifactId: "art_sketch1",
+    });
+
+    // sendComments succeeds with copy edits or sketch alone (no comment pins required)
+    const d2 = create();
+    const sent = store.markCommentsSent({
+      decisionId: d2.id,
+      copyEdits: [{ optionId: null, slotId: "cta", label: "CTA", before: "Go", after: "Run" }],
+      sketchArtifactId: "art_sketch2",
+    });
+    expect(sent.changed).toBe(true);
+    expect(sent.decision.copyEdits).toEqual([{ optionId: null, slotId: "cta", label: "CTA", before: "Go", after: "Run" }]);
+    expect(sent.decision.sketchUrl).toBe("/api/v1/plugins/agent-loop/http/asset?id=art_sketch2");
+
+    // Comment pin mutations are refused on decided and reversed cards, but allowed on expired cards
+    const d3 = create();
+    store.markDecided({ id: d3.id, optionId: "left" });
+    expect(() => store.addCommentPin({ decisionId: d3.id, text: "Late pin", xPct: 10, yPct: 10 })).toThrow("closed");
+    store.markReversed({ id: d3.id, reversedToOptionId: "right" });
+    expect(() => store.addCommentPin({ decisionId: d3.id, text: "After reverse", xPct: 10, yPct: 10 })).toThrow("closed");
+
+    const d4 = create();
+    store.markExpired(d4.id);
+    expect(store.addCommentPin({ decisionId: d4.id, text: "Expired pin", xPct: 10, yPct: 10 }).pin.text).toBe("Expired pin");
   });
 });

@@ -3,11 +3,16 @@ import { experimental_PluginRpcRefusal, type BbPluginApi, type PluginRpcHandlers
 import {
   commentPinSchema,
   conversationAnchorSchema,
+  copyEditDiffSchema,
+  critiqueTagSchema,
   decisionOptionSchema,
+  redirectDirectionSchema,
   visualArtifactSchema,
   type CommentPin,
   type CommentPinInput,
   type ConversationAnchor,
+  type CopyEditDiff,
+  type CritiqueTag,
   type DecisionCounts,
   type DecisionDetail,
   type DecisionEvent,
@@ -17,6 +22,7 @@ import {
   type DecisionSummary,
   type DeliveryReceipt,
   type ProgressLine,
+  type RedirectDirection,
   type RpcContract,
 } from "./contract";
 import type { HealthDecisionSnapshot, HealthDecisionSource } from "./health";
@@ -143,6 +149,8 @@ export const MIGRATIONS: readonly string[] = [
    CREATE INDEX decisions_updated ON decisions(updated_at DESC, short_num DESC);
    CREATE INDEX decisions_counts ON decisions(status, urgency, expires_at, unread, agent_updated_at, project_id, thread_id);
    CREATE INDEX decision_events_by_decision ON decision_events(decision_id, created_at);`,
+  `ALTER TABLE decisions ADD COLUMN copy_edits_json TEXT NOT NULL DEFAULT '[]';
+   ALTER TABLE decisions ADD COLUMN sketch_artifact_id TEXT;`,
 ];
 
 type Approval = Extract<PluginThreadEventPayloads["interaction.pending"]["interaction"]["payload"], { kind: "approval" }>;
@@ -244,11 +252,13 @@ type SummaryRow = Omit<DecisionSummary, "anchor" | "unread" | "optionCount" | "o
   "reversedToOptionKey" | "reversedToOptionLabel"> & { anchorJson: string | null; unread: number; previews: string };
 type DetailRow = SummaryRow & {
   contextMarkdown: string | null; artifact: string; choices: string; fallbackOptionId: string | null;
-  humanNote: string | null; pins: string; updateArtifact: string | null; deliveryError: string | null; lines: string;
+  humanNote: string | null; pins: string; copyEditsJson: string; sketchArtifactId: string | null;
+  updateArtifact: string | null; deliveryError: string | null; lines: string;
 };
 const detailColumns = `${summaryColumns}, context_markdown AS contextMarkdown, visual_artifact_json AS artifact,
  options_json AS choices, fallback_option_id AS fallbackOptionId, human_note AS humanNote,
- comment_pins_json AS pins, agent_update_artifact_json AS updateArtifact, delivery_error AS deliveryError,
+ comment_pins_json AS pins, copy_edits_json AS copyEditsJson, sketch_artifact_id AS sketchArtifactId,
+ agent_update_artifact_json AS updateArtifact, delivery_error AS deliveryError,
  progress_lines_json AS lines`;
 
 function summary({ anchorJson, previews, unread, ...row }: SummaryRow): DecisionSummary {
@@ -265,10 +275,20 @@ function summary({ anchorJson, previews, unread, ...row }: SummaryRow): Decision
   };
 }
 
-function detail({ artifact, choices, updateArtifact, pins, lines, ...row }: DetailRow, events: DecisionEvent[]): DecisionDetail {
+function assetUrl(pluginId: string, artifactId: string | null | undefined): string | null {
+  return artifactId ? `/api/v1/plugins/${pluginId}/http/asset?id=${artifactId}` : null;
+}
+
+function detail(
+  { artifact, choices, updateArtifact, pins, copyEditsJson, sketchArtifactId, lines, ...row }: DetailRow,
+  events: DecisionEvent[],
+  pluginId: string,
+): DecisionDetail {
   return {
     ...summary(row), events, visualArtifact: JSON.parse(artifact), options: JSON.parse(choices),
-    commentPins: JSON.parse(pins), progressLines: JSON.parse(lines),
+    commentPins: JSON.parse(pins), copyEdits: JSON.parse(copyEditsJson || "[]"),
+    sketchUrl: assetUrl(pluginId, sketchArtifactId),
+    progressLines: JSON.parse(lines),
     agentUpdateArtifact: updateArtifact ? JSON.parse(updateArtifact) : null,
     contextMarkdown: row.contextMarkdown, humanNote: row.humanNote, deliveryError: row.deliveryError,
     fallbackOptionId: row.fallbackOptionId,
@@ -320,8 +340,14 @@ function shortNum(key: string): number | null {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
+export type WithSketch<T> = T & { sketchArtifactId?: string | null };
+
 export class DecisionStore implements HealthDecisionSource {
-  constructor(private readonly db: Database, private readonly onChange?: Changed) {}
+  constructor(
+    private readonly db: Database,
+    private readonly onChange?: Changed,
+    private readonly pluginId = "agent-loop",
+  ) {}
 
   listDecisionsForHealth(projectId?: string): HealthDecisionSnapshot[] {
     return this.db.prepare<unknown[], HealthDecisionSnapshot>(`SELECT id, project_id AS projectId,
@@ -408,16 +434,45 @@ export class DecisionStore implements HealthDecisionSource {
       filter += num ? " AND short_num=?" : " AND id=?";
       args.push(num ?? key);
     }
-    type Row = SummaryRow & { note: string | null; pins: string };
-    return this.db.prepare<unknown[], Row>(`SELECT ${summaryColumns}, human_note AS note,
-        comment_pins_json AS pins FROM decisions WHERE ${filter} ORDER BY updated_at DESC, short_num DESC LIMIT ?`)
-      .all(...args, limit).map(({ note, pins, ...row }) => ({
-        ...summary(row), humanNote: note, commentPins: JSON.parse(pins) as CommentPin[],
-      }));
+    type Row = SummaryRow & { note: string | null; pins: string; copyEditsJson: string; sketchArtifactId: string | null };
+    const rows = this.db.prepare<unknown[], Row>(`SELECT ${summaryColumns}, human_note AS note,
+        comment_pins_json AS pins, copy_edits_json AS copyEditsJson, sketch_artifact_id AS sketchArtifactId
+        FROM decisions WHERE ${filter} ORDER BY updated_at DESC, short_num DESC LIMIT ?`)
+      .all(...args, limit);
+    const redirects = this.latestRedirects(rows.map(r => r.id));
+    return rows.map(({ note, pins, copyEditsJson, sketchArtifactId, ...row }) => {
+      const redirect = redirects.get(row.id) ?? { direction: null, tags: [] };
+      return {
+        ...summary(row),
+        humanNote: note,
+        commentPins: JSON.parse(pins) as CommentPin[],
+        copyEdits: JSON.parse(copyEditsJson || "[]") as CopyEditDiff[],
+        sketchUrl: assetUrl(this.pluginId, sketchArtifactId),
+        sketchArtifactId,
+        redirectDirection: redirect.direction,
+        critiqueTags: redirect.tags,
+      };
+    });
+  }
+
+  private latestRedirects(ids: string[]) {
+    const map = new Map<string, { direction: RedirectDirection | null; tags: CritiqueTag[] }>();
+    if (!ids.length) return map;
+    const rows = this.db.prepare<string[], { decisionId: string; json: string }>(
+      `SELECT decision_id AS decisionId, payload_json AS json FROM decision_events
+       WHERE decision_id IN (${ids.map(() => "?")}) AND event_type = 'rejected'
+       ORDER BY decision_id, rowid DESC`,
+    ).all(...ids);
+    for (const row of rows) {
+      if (map.has(row.decisionId)) continue;
+      map.set(row.decisionId, parseRedirectPayload(JSON.parse(row.json)));
+    }
+    return map;
   }
 
   private events(ids: string[]) {
     const grouped = new Map<string, DecisionEvent[]>();
+    if (!ids.length) return grouped;
     const rows = this.db.prepare<string[], Omit<DecisionEvent, "payload"> & { json: string }>(
       `SELECT id, decision_id AS decisionId, actor_kind AS actorKind, actor_id AS actorId, event_type AS eventType,
        summary, payload_json AS json, created_at AS createdAt FROM decision_events
@@ -434,7 +489,7 @@ export class DecisionStore implements HealthDecisionSource {
     const num = shortNum(key);
     const row = this.db.prepare<[number | string], DetailRow>(
       `SELECT ${detailColumns} FROM decisions WHERE ${num ? "short_num" : "id"}=?`).get(num ?? key);
-    return row ? detail(row, this.events([row.id]).get(row.id) ?? []) : null;
+    return row ? detail(row, this.events([row.id]).get(row.id) ?? [], this.pluginId) : null;
   }
 
   getDecisionsByIds(keys: string[]): Record<string, DecisionDetail | null> {
@@ -446,11 +501,16 @@ export class DecisionStore implements HealthDecisionSource {
     const events = this.events(rows.map(r => r.id));
     const results = new Map<string | number, DecisionDetail>();
     for (const row of rows) {
-      const result = detail(row, events.get(row.id) ?? []);
+      const result = detail(row, events.get(row.id) ?? [], this.pluginId);
       results.set(row.id, result);
       results.set(row.shortNum, result);
     }
     return Object.fromEntries(keys.map(k => [k, results.get(shortNum(k) ?? k) ?? null]));
+  }
+
+  sketchArtifactId(id: string): string | null {
+    const raw = this.db.prepare<[string], string | null>("SELECT sketch_artifact_id FROM decisions WHERE id=?").pluck().get(id);
+    return typeof raw === "string" && raw ? raw : null;
   }
 
   require(key: string): DecisionDetail {
@@ -589,22 +649,31 @@ export class DecisionStore implements HealthDecisionSource {
     }).decision;
   }
 
-  markDecided(input: RpcInput<"decide">, fromComposer = false): Mutation {
+  markDecided(input: WithSketch<RpcInput<"decide">>, fromComposer = false): Mutation {
+    const receiptInput = receiptSnapshot(input);
     return this.change(input.id, (d, now) => {
       if (!isActive(d) && fromComposer) return null;
       requireActive(d);
       const option = findOption(d, input.optionId);
+      const { fields: editFields, actionEdits } = copyEditFields(d, input.copyEdits);
+      const sketchId = input.sketchArtifactId?.trim() || null;
       return {
         fields: {
-          ...pinFields(d, input.commentPins, now), status: "decided", selected_option_id: option.id,
+          ...pinFields(d, input.commentPins, now), ...editFields,
+          ...(sketchId ? { sketch_artifact_id: sketchId } : {}),
+          status: "decided", selected_option_id: option.id,
           human_note: input.note ?? null, decided_at: now, unread: 0,
           ...(fromComposer ? { delivery_status: "delivered", delivery_error: null } : {}),
         },
         type: "decided", summary: `Chose ${option.key} (${input.customLabel?.trim() || option.label})`,
-        payload: { optionId: option.id, note: input.note ?? null, customLabel: input.customLabel ?? null },
+        payload: {
+          optionId: option.id, note: input.note ?? null, customLabel: input.customLabel ?? null,
+          ...(actionEdits.length ? { copyEdits: actionEdits } : {}),
+          ...(sketchId ? { sketchArtifactId: sketchId } : {}),
+        },
         delivery: !fromComposer,
       };
-    }, { action: "decide", input });
+    }, { action: "decide", input: receiptInput });
   }
 
   markExternallyDecided(id: string, message: string, optionId?: string) {
@@ -643,22 +712,38 @@ export class DecisionStore implements HealthDecisionSource {
     }, { action: "ask", input });
   }
 
-  markRejected(input: RpcInput<"reject">): Mutation {
+  markRejected(input: WithSketch<RpcInput<"reject">>): Mutation {
+    const receiptInput = receiptSnapshot(input);
     return this.change(input.id, (d, now) => {
       requireActive(d);
+      const { fields: editFields, actionEdits } = copyEditFields(d, input.copyEdits);
+      const sketchId = input.sketchArtifactId?.trim() || null;
+      const tags = dedupeTags(input.tags);
+      const reason = input.reason?.trim() ? input.reason : null;
       return {
-        fields: { ...pinFields(d, input.commentPins, now), status: input.close ? "decided" : "in_progress",
-          decided_at: input.close ? now : null, unread: 0, human_note: input.reason ?? null },
+        fields: {
+          ...pinFields(d, input.commentPins, now), ...editFields,
+          ...(sketchId ? { sketch_artifact_id: sketchId } : {}),
+          status: input.close ? "decided" : "in_progress",
+          decided_at: input.close ? now : null, unread: 0, human_note: reason,
+        },
         type: "rejected", summary: input.close ? "Declined" : "Requested new options",
-        payload: { reason: input.reason ?? null, close: input.close }, delivery: true,
+        payload: {
+          reason, close: input.close,
+          ...(input.direction ? { direction: input.direction } : {}),
+          ...(tags.length ? { tags } : {}),
+          ...(actionEdits.length ? { copyEdits: actionEdits } : {}),
+          ...(sketchId ? { sketchArtifactId: sketchId } : {}),
+        },
+        delivery: true,
       };
-    }, { action: "reject", input });
+    }, { action: "reject", input: receiptInput });
   }
 
   addCommentPin({ decisionId, pinId, ...input }: RpcInput<"addCommentPin">) {
     const id = pinId ?? identifier("pin");
     const { decision } = this.change(decisionId, (d, now) => {
-      requireNotWithdrawn(d);
+      requirePinEditable(d);
       const fields = pinFields(d, [{ ...input, id }], now);
       if (fields.comment_pins_json === JSON.stringify(d.commentPins)) return null;
       return { fields, type: "comment_pinned", summary: "Pinned a comment", payload: { pinId: id, ...input } };
@@ -668,7 +753,7 @@ export class DecisionStore implements HealthDecisionSource {
 
   updateCommentPin(input: RpcInput<"updateCommentPin">) {
     return this.change(input.decisionId, d => {
-      requireNotWithdrawn(d);
+      requirePinEditable(d);
       const existing = d.commentPins.find(pin => pin.id === input.pinId);
       if (!existing) refuse("Comment pin not found.", "not_found");
       if (input.text != null && !input.text.trim()) refuse("Enter a comment.");
@@ -683,17 +768,33 @@ export class DecisionStore implements HealthDecisionSource {
     }).decision;
   }
 
-  markCommentsSent(input: RpcInput<"sendComments">): Mutation {
+  markCommentsSent(input: WithSketch<RpcInput<"sendComments">>): Mutation {
     return this.change(input.decisionId, d => {
       requireActive(d);
       const pins = d.commentPins.filter(pin => !pin.resolved);
-      if (!pins.length) refuse("Pin a comment before sending.");
+      const { fields: editFields, actionEdits } = copyEditFields(d, input.copyEdits);
+      const sketchId = input.sketchArtifactId?.trim() || null;
+      if (!pins.length && !actionEdits.length && !sketchId) {
+        refuse("Pin a comment, edit copy, or attach a sketch before sending.");
+      }
       const previous = [...d.events].reverse().find(e => !e.eventType.startsWith("delivery_") && e.eventType !== "read");
-      if (previous?.eventType === "comments_sent" && previous.payload.note === (input.note ?? null)
+      if (previous?.eventType === "comments_sent"
+        && previous.payload.note === (input.note ?? null)
+        && JSON.stringify(previous.payload.copyEdits ?? []) === JSON.stringify(actionEdits)
+        && (previous.payload.sketchArtifactId ?? null) === sketchId
         && d.deliveryStatus !== "failed") return null;
       return {
-        fields: { status: "in_progress", unread: 0, human_note: input.note ?? null },
-        type: "comments_sent", summary: "Requested changes", payload: { pinIds: pins.map(pin => pin.id), note: input.note ?? null },
+        fields: {
+          ...editFields,
+          ...(sketchId ? { sketch_artifact_id: sketchId } : {}),
+          status: "in_progress", unread: 0, human_note: input.note ?? null,
+        },
+        type: "comments_sent", summary: "Requested changes",
+        payload: {
+          pinIds: pins.map(pin => pin.id), note: input.note ?? null,
+          ...(actionEdits.length ? { copyEdits: actionEdits } : {}),
+          ...(sketchId ? { sketchArtifactId: sketchId } : {}),
+        },
         delivery: true,
       };
     });
@@ -788,9 +889,18 @@ export class DecisionStore implements HealthDecisionSource {
           this.record(d.id, d.agentName, { actor: "system", type: "expired", summary: "Decision expired" }, now);
         }
       }
+      const summary = delivery.status !== "delivered"
+        ? (delivery.detail ?? "Delivery pending")
+        : delivery.detail === "queued:truncated"
+          ? "Queued abbreviated feedback"
+          : delivery.detail === "queued"
+            ? "Queued"
+            : delivery.detail === "truncated"
+              ? "Sent abbreviated feedback"
+              : "Delivered";
       return {
         fields, type: delivery.status === "delivered" ? "delivery_ok" : `delivery_${delivery.status}`,
-        actor: "system", summary: delivery.status === "delivered" ? "Delivered" : delivery.detail ?? "Delivery pending",
+        actor: "system", summary,
         payload: { ...delivery },
       };
     }).decision;
@@ -810,6 +920,13 @@ function requireNotWithdrawn(d: DecisionDetail) {
   if (d.status === "withdrawn") refuse("This decision was withdrawn.", "conflict");
 }
 
+function requirePinEditable(d: DecisionDetail) {
+  requireNotWithdrawn(d);
+  if (d.status === "decided" || d.status === "reversed") {
+    refuse("This decision is closed.", "conflict");
+  }
+}
+
 function pinFields(d: DecisionDetail, inputs: CommentPinInput[] | undefined, now: number): Changes {
   if (!inputs?.length) return {};
   const pins = new Map(d.commentPins.map(pin => [pin.id, pin]));
@@ -823,4 +940,66 @@ function pinFields(d: DecisionDetail, inputs: CommentPinInput[] | undefined, now
   }
   if (pins.size > 50) refuse("A decision can hold up to 50 pins.");
   return { comment_pins_json: JSON.stringify([...pins.values()]), comment_pin_count: pins.size };
+}
+
+export function normalizeCopyEdits(inputs: CopyEditDiff[] | undefined, existing: CopyEditDiff[] = []): CopyEditDiff[] {
+  const merged = new Map<string, CopyEditDiff>();
+  for (const item of existing) {
+    const parsed = copyEditDiffSchema.parse(item);
+    if (parsed.before !== parsed.after) merged.set(`${parsed.optionId ?? ""}::${parsed.slotId}`, parsed);
+  }
+  for (const item of inputs ?? []) {
+    const parsed = copyEditDiffSchema.parse(item);
+    const key = `${parsed.optionId ?? ""}::${parsed.slotId}`;
+    const prev = merged.get(key);
+    const before = prev ? prev.before : parsed.before;
+    if (before === parsed.after) merged.delete(key);
+    else merged.set(key, { optionId: parsed.optionId, slotId: parsed.slotId, label: parsed.label, before, after: parsed.after });
+  }
+  if (merged.size > 50) refuse("A decision can hold up to 50 copy edits.");
+  return [...merged.values()];
+}
+
+function copyEditFields(d: DecisionDetail, inputs: CopyEditDiff[] | undefined): { fields: Changes; actionEdits: CopyEditDiff[] } {
+  if (inputs === undefined) return { fields: {}, actionEdits: [] };
+  for (const item of inputs) {
+    if (item.optionId != null) findOption(d, item.optionId);
+  }
+  const actionEdits = normalizeCopyEdits(inputs);
+  const merged = normalizeCopyEdits(inputs, d.copyEdits);
+  return { fields: { copy_edits_json: JSON.stringify(merged) }, actionEdits };
+}
+
+export function dedupeTags(tags: CritiqueTag[] | undefined): CritiqueTag[] {
+  if (!tags?.length) return [];
+  const seen = new Set<CritiqueTag>();
+  const out: CritiqueTag[] = [];
+  for (const tag of tags) {
+    if (!seen.has(tag)) {
+      seen.add(tag);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
+export function parseRedirectPayload(payload: Record<string, unknown> | undefined): {
+  direction: RedirectDirection | null;
+  tags: CritiqueTag[];
+} {
+  if (!payload) return { direction: null, tags: [] };
+  const dir = redirectDirectionSchema.safeParse(payload.direction);
+  const rawTags = Array.isArray(payload.tags) ? payload.tags : [];
+  const tags: CritiqueTag[] = [];
+  for (const item of rawTags) {
+    const parsed = critiqueTagSchema.safeParse(item);
+    if (parsed.success && !tags.includes(parsed.data)) tags.push(parsed.data);
+  }
+  return { direction: dir.success ? dir.data : null, tags };
+}
+
+function receiptSnapshot<T extends Receipt & { sketchDataUri?: string; sketchArtifactId?: string | null }>(input: T): Receipt {
+  if (!("sketchDataUri" in input)) return input;
+  const { sketchDataUri: _omitted, ...rest } = input;
+  return rest;
 }

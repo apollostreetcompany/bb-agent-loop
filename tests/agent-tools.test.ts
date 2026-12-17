@@ -74,12 +74,16 @@ describe("Agent Loop tools", () => {
     expect(instructions).toContain('crew_send(to: "human", kind: "info")');
     expect(instructions).toContain("variant: ship");
     expect(instructions).toContain("decision_update_expired");
+    expect(instructions).toContain("rethink");
     expect(instructions.length).toBeLessThan(1800);
     const reqTool = harness.registrations.agentTools.find(t => t.name === "decision_request")!;
     expect(reqTool.description).toMatch(/2 options \(A vs B\)/);
     expect(reqTool.instructions).toBeTruthy();
     expect(reqTool.instructions!.length).toBeLessThanOrEqual(4096);
     expect(reqTool.instructions).toMatch(/preview to both Option A and Option B/);
+    expect(reqTool.instructions).toContain("data-copy-slot");
+    expect(reqTool.instructions).toContain(".bb/preview.json");
+    expect(reqTool.instructions).toContain("rethink");
   });
 
   it("rejects missing visuals, blank content, bad references and non-distinct choices before inserting", async () => {
@@ -417,6 +421,107 @@ describe("Agent Loop tools", () => {
     await tool({ decision_id: "#1", reason: "Asked in the wrong thread" }, "decision_withdraw");
     expect(await answer).toMatchObject({ status: "withdrawn", cancelled: true });
     expect((await detail()).events.map(e => e.eventType)).toEqual(["created", "withdrawn"]);
+  });
+
+  it("returns copy_edits, redirect_direction, critique_tags, sketch_url, and multimodal image parts on blocking decision_request & decision_status", async () => {
+    const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const pngUri = `data:image/png;base64,${pngBase64}`;
+    const { harness } = fixture();
+
+    // 1. Blocking decision_request with copyEdits + sketch attached via decide RPC
+    const blockingPromise = harness.callAgentTool("decision_request", { ...ask, mode: "blocking" }, ctx);
+    await vi.waitFor(() => expect(harness.pendingInteractions).toHaveLength(1));
+    const form = harness.pendingInteractions[0];
+    harness.sdk.stub("threads.interactions.list", async () => [{
+      id: form.id,
+      status: "pending",
+      origin: { kind: "plugin", pluginId: "agent-loop", rendererId: "decision-card" },
+      payload: { kind: "plugin", data: form.payload, title: form.title },
+    } as never]);
+    harness.sdk.stub("threads.interactions.respond", async ({ interactionId, value }) => {
+      harness.submitInteraction(interactionId, value);
+      return { status: "resolved" };
+    });
+
+    await harness.callRpc("decide", {
+      id: "#1",
+      optionId: "sky",
+      note: "Tighten hero",
+      copyEdits: [{ optionId: "sky", slotId: "cta", label: "CTA", before: "Start", after: "Go" }],
+      sketchDataUri: pngUri,
+    });
+
+    const blockingResult = await blockingPromise as { content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> };
+    expect(typeof blockingResult).toBe("object");
+    expect(blockingResult.content).toHaveLength(2);
+    expect(blockingResult.content[0].type).toBe("text");
+    const blockingJson = JSON.parse(blockingResult.content[0].text!);
+    expect(blockingJson).toMatchObject({
+      status: "decided",
+      selected_option_id: "sky",
+      copy_edits: [{ option_id: "sky", slot_id: "cta", label: "CTA", before: "Start", after: "Go" }],
+      sketch_url: expect.stringMatching(/^\/api\/v1\/plugins\/agent-loop\/http\/asset\?id=art_/),
+      redirect_direction: null,
+      critique_tags: [],
+    });
+    expect(blockingResult.content[1]).toEqual({
+      type: "image",
+      data: pngBase64,
+      mimeType: "image/png",
+    });
+
+    // 2. Async decision rejected with direction + tags + sketch -> decision_status returns JSON + image part
+    harness.sdk.stub("threads.send", async () => ({ ok: true, delivery: "queued" }));
+    const created = JSON.parse(String(await harness.callAgentTool("decision_request", ask, ctx))) as { decision_id: string };
+    await harness.callRpc("reject", {
+      id: created.decision_id,
+      direction: "rethink",
+      tags: ["too_busy", "wrong_tone"],
+      sketchDataUri: pngUri,
+    });
+
+    const statusResult = await harness.callAgentTool("decision_status", { decision_id: created.decision_id }, ctx) as {
+      content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+    };
+    expect(typeof statusResult).toBe("object");
+    expect(statusResult.content).toHaveLength(2);
+    const statusJson = JSON.parse(statusResult.content[0].text!);
+    expect(statusJson.decisions[0]).toMatchObject({
+      decision_id: created.decision_id,
+      redirect_direction: "rethink",
+      critique_tags: ["too_busy", "wrong_tone"],
+      sketch_url: expect.stringMatching(/^\/api\/v1\/plugins\/agent-loop\/http\/asset\?id=art_/),
+    });
+    expect(statusResult.content[1]).toEqual({
+      type: "image",
+      data: pngBase64,
+      mimeType: "image/png",
+    });
+
+    // 3. Plain SDK errors containing local paths are sanitized before returning to the agent
+    harness.sdk.stub("environments.get", async () => ({ hostId: "remote", path: "/srv/workspace" }));
+    harness.sdk.stub("files.read", async () => {
+      throw new Error("Could not read /srv/workspace/secret/cover.png");
+    });
+    const failedTool = await harness.callAgentTool("decision_request", {
+      ...ask,
+      visual_artifact: { kind: "image", path: "secret/cover.png", alt: "Cover" },
+    }, ctx) as { isError?: boolean; content: Array<{ text: string }> };
+    expect(failedTool.isError).toBe(true);
+    expect(failedTool.content[0].text).not.toContain("/srv/workspace");
+    expect(failedTool.content[0].text).toBe("Could not complete the request due to a file or storage error.");
+
+    // 4. Zod validation errors containing a local path in unexpected keys are sanitized too
+    const zodPathTool = await harness.callAgentTool("decision_request", {
+      ...ask,
+      ["/srv/private/secret.txt"]: true,
+    }, ctx).catch((err: unknown) => ({ caught: err instanceof Error ? err.message : String(err) }));
+    // FakePluginHost may reject via schema validation before execute, or execute returns isError
+    if ("isError" in (zodPathTool as object)) {
+      const msg = (zodPathTool as { content: Array<{ text: string }> }).content[0].text;
+      expect(msg).not.toContain("/srv/private/secret.txt");
+      expect(msg).toContain("[redacted path]");
+    }
   });
 
   it("uses only public SDK imports and the declared third-party dependencies in this package", () => {

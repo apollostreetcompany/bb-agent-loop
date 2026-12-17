@@ -4,7 +4,7 @@ import type { DecisionDetail, DecisionOption, VisualArtifact } from "../../lib/c
 import { DotMatrix } from "../company/dot-matrix";
 import { sameCopy } from "../shared/controls";
 import { Icon } from "../ui/icon";
-import { Frame, prepareFrame, safePreviewUrl } from "./frame";
+import { Frame, prepareFrame, safePreviewUrl, type CopyEditNotification, type PreviewThemeInput } from "./frame";
 import "./artifact.css";
 
 export function imageSource(value: string) {
@@ -71,7 +71,7 @@ export function keyFor(d: DecisionDetail, option?: DecisionOption | null) {
   return `${d.id}:${option?.id ?? "main"}`;
 }
 
-export function prewarm(d: DecisionDetail) {
+export function prewarm(d: DecisionDetail, projectTheme?: PreviewThemeInput | null) {
   const options = d.variant === "compare" ? d.options.slice(0, 3) : d.options.slice(0, 1);
   for (const option of options.length ? options : [null]) {
     const artifact = option?.preview ?? d.visualArtifact;
@@ -81,7 +81,7 @@ export function prewarm(d: DecisionDetail) {
       img.src = artifact.assetUrl;
       void img.decode?.().catch(() => {});
     } else if (artifact.kind === "html") {
-      prepareFrame(artifact, keyFor(d, option));
+      prepareFrame(artifact, keyFor(d, option), projectTheme);
     }
   }
 }
@@ -93,13 +93,25 @@ type PreviewProps = {
   thumbnail?: boolean;
   priority?: boolean;
   hideTitle?: boolean;
+  editMode?: boolean;
+  readOnly?: boolean;
+  projectTheme?: PreviewThemeInput | null;
+  copyResetKey?: number;
+  onCopyEdit?: (edit: CopyEditNotification) => void;
+  onCopyEditError?: (message: string) => void;
 };
-export const Artifact = memo(function Artifact({ artifact, cacheKey, title, thumbnail = false, priority = false, hideTitle }: PreviewProps) {
+export const Artifact = memo(function Artifact({
+  artifact, cacheKey, title, thumbnail = false, priority = false, hideTitle,
+  editMode = false, readOnly = false, projectTheme, copyResetKey = 0, onCopyEdit, onCopyEditError,
+}: PreviewProps) {
   const explicitTitle = artifactTitle(artifact);
   const accessibleTitle = explicitTitle || title;
   switch (artifact.kind) {
     case "preview_url":
-    case "html": return <Frame artifact={artifact} title={accessibleTitle} cacheKey={cacheKey} thumbnail={thumbnail} priority={priority} />;
+    case "html": return <Frame artifact={artifact} title={accessibleTitle} cacheKey={cacheKey}
+      thumbnail={thumbnail} priority={priority} editMode={editMode} readOnly={readOnly}
+      projectTheme={projectTheme} copyResetKey={copyResetKey} onCopyEdit={onCopyEdit}
+      onCopyEditError={onCopyEditError} />;
     case "image": return <Picture key={artifact.assetUrl} image={artifact} thumbnail={thumbnail} />;
     case "video": return <Film key={artifact.url} video={artifact} thumbnail={thumbnail} />;
     case "cards": return <Metrics artifact={artifact} />;

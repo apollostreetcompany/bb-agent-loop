@@ -9,6 +9,7 @@ import { REALTIME_DECISIONS_CHANNEL, REALTIME_HEALTH_CHANNEL, TAGS, rpcContract,
 import { createDelivery } from "./lib/delivery";
 import { createExpiryWatcher, createWakeup } from "./lib/expiry";
 import { createHealthEngine } from "./lib/health/index";
+import { createPreviewThemeLoader } from "./lib/preview-theme";
 import { DecisionStore, MIGRATIONS, refuse } from "./lib/store";
 
 export { rpcContract } from "./lib/contract";
@@ -17,12 +18,13 @@ export default function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, [...MIGRATIONS]);
   const lifetime = new AbortController();
-  const store = new DecisionStore(db, changed);
+  const store = new DecisionStore(db, changed, bb.pluginId);
   const artifacts = createArtifacts(bb, db);
   const health = createHealthEngine({ bb, db, decisions: store });
+  const previewTheme = createPreviewThemeLoader(bb);
   const crew = createCrewBridge(bb, store);
   const interactions = createInteractionBridge(bb, store, crew);
-  const delivery = createDelivery(bb, store);
+  const delivery = createDelivery(bb, store, artifacts);
   const expiry = createExpiryWatcher(bb, store, delivery);
   const bridge = createWakeup();
   const agents = registerAgentTools(bb, store, crew, artifacts);
@@ -85,12 +87,17 @@ export default function plugin(bb: BbPluginApi) {
       invalidate(input.projectId);
       return { ok: true };
     },
+    getProjectPreviewTheme: ({ projectId }) => previewTheme.getProjectPreviewTheme(projectId),
     async syncNow({ projectId }) {
       const [syncedCrew, syncedInteractions] = await Promise.all([
         crew.sync(projectId, lifetime.signal), interactions.sync(projectId, lifetime.signal),
       ]);
       // Include already-due interactions discovered by this scan.
       const expiredCount = await expiry.expireDue(projectId);
+      previewTheme.invalidate(projectId);
+      notify(() => bb.rpc.experimental_invalidate(
+        projectId ? [TAGS.previewThemeAll, TAGS.previewTheme(projectId)] : [TAGS.previewThemeAll],
+      ));
       invalidate(projectId);
       return { syncedCrew, syncedInteractions, expiredCount };
     },

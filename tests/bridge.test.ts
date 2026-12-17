@@ -708,6 +708,26 @@ describe("BB 0.49 approval scope and provider acknowledgement", () => {
     expect(harness.sdk.callsTo("threads.interactions.resolve")).toHaveLength(2);
   });
 
+  it("sanitizes provider interruption statusReason when it contains a local path", async () => {
+    const { harness, emit, detail } = interactionFixture();
+    await emit({ ...approval(command), id: "leaky-interrupt" });
+    harness.sdk.stub("threads.interactions.resolve", async () => ({ status: "resolving" }));
+    await harness.callRpc("decide", { id: "1", optionId: "allow_once" });
+    harness.sdk.stub("threads.interactions.get", async () => ({
+      ...approval(command),
+      id: "leaky-interrupt",
+      status: "interrupted",
+      statusReason: "Approval failed while opening /home/example/private-example/proof.pdf",
+    }));
+    expect(await harness.callRpc("syncNow", {})).toMatchObject({ syncedInteractions: 1 });
+    const d = await detail("1");
+    expect(d).toMatchObject({
+      deliveryStatus: "failed",
+      deliveryError: "The provider interrupted the answer.",
+    });
+    expect(JSON.stringify(d?.events)).not.toContain("/home/example/private-example/proof.pdf");
+  });
+
   it("reopens a confirmed unanswered prompt on delivery failure without replaying an approval", async () => {
     const { harness, emit, detail } = interactionFixture();
     await emit(approval(command));

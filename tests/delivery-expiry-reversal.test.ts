@@ -1,7 +1,9 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { rpcContract, TAGS, type DecisionDetail } from "../lib/contract";
+import { createDelivery } from "../lib/delivery";
 import * as health from "../lib/health/index";
+import { DecisionStore, MIGRATIONS } from "../lib/store";
 import plugin from "../server";
 
 const ctx = { threadId: "writer-1", projectId: "issue-14" };
@@ -96,7 +98,7 @@ describe("expiry, agent report and human reversal", () => {
     const [result, duplicate] = await Promise.all([harness.callRpc("reverse", reverse), harness.callRpc("reverse", reverse)]);
     expect(result).toMatchObject({
       decision: { status: "reversed", agentChosenOptionId: "bold", reversedToOptionId: "tin", expiredAt: due },
-      toastMessage: `✓ Reversal sent to ${crew ? "design" : "Helen"} · switching to A`,
+      toastMessage: `✓ Reversal queued for ${crew ? "design" : "Helen"}`,
       delivery: { status: "delivered", channel: crew ? "crew" : "thread" },
     });
     expect(duplicate).toEqual(result);
@@ -128,7 +130,7 @@ describe("expiry, agent report and human reversal", () => {
     await create();
     await harness.callRpc("updateExpired", { id: "1", customChoiceLabel: "Monochrome", summary: "Kept costs down" });
     const message = { id: "1", message: "Which stock?", clientMutationId: "question" };
-    expect(await harness.callRpc("messageExpired", message)).toMatchObject({ toastMessage: "✓ Message sent to Helen" });
+    expect(await harness.callRpc("messageExpired", message)).toMatchObject({ toastMessage: "✓ Message queued for Helen" });
     await harness.callRpc("messageExpired", message);
     expect(messages()).toHaveLength(1);
     expect(messages()[0]).toContain("Which stock?");
@@ -157,7 +159,7 @@ describe("expiry, agent report and human reversal", () => {
     expect(messages()).toHaveLength(1);
     expect((await get()).expiredAt).toBeNull();
     release();
-    expect(await answer).toMatchObject({ toastMessage: "✓ Sent to Helen · back at work" });
+    expect(await answer).toMatchObject({ toastMessage: "✓ Sent to Helen" });
     expect(await reverse).toMatchObject({ decision: { status: "reversed" } });
     expect(messages()[1]).toContain("Previous choice: Option A (Tin label)");
     watcher.controller.abort();
@@ -195,7 +197,7 @@ describe("delivery from the registered RPC handlers", () => {
     await harness.callRpc("updateCommentPin", { decisionId: "1", pinId: "p3", remove: true });
     expect(messages()).toHaveLength(0);
     expect(await harness.callRpc("sendComments", { decisionId: "#1", note: "Send a new proof" })).toMatchObject({
-      decision: { status: "in_progress", commentPinCount: 2 }, toastMessage: "✓ Sent 1 comment to Helen",
+      decision: { status: "in_progress", commentPinCount: 2 }, toastMessage: "✓ Queued 1 comment for Helen",
     });
     expect(messages()[0]).toContain('Pin #1 (42%, 68%) [Option B]: "Frame the title"');
     expect(messages()[0]).toContain("Send a new proof");
@@ -203,8 +205,13 @@ describe("delivery from the registered RPC handlers", () => {
     expect((await get()).events.map(e => e.eventType)).toContain("comment_removed");
     await harness.callRpc("updateCommentPin", { decisionId: "1", pinId: "p2", resolved: false });
     expect(await harness.callRpc("sendComments", { decisionId: "1" })).toMatchObject({
-      toastMessage: "✓ Sent 2 comments to Helen",
+      toastMessage: "✓ Queued 2 comments for Helen",
     });
+    // Resolving Pin #1 preserves Pin #2's original 1-based number in delivered feedback
+    await harness.callRpc("updateCommentPin", { decisionId: "1", pinId: "p1", resolved: true });
+    await harness.callRpc("sendComments", { decisionId: "1" });
+    expect(messages().at(-1)).toContain('Pin #2 (42%, 68%) [Option B]: "Already fixed"');
+    expect(messages().at(-1)).not.toContain("Pin #1");
     await expect(harness.callRpc("addCommentPin", { ...add, xPct: 101 })).rejects.toMatchObject({ code: "invalid_input" });
     await expect(harness.callRpc("updateCommentPin", { decisionId: "1", pinId: "deleted", text: "x" })).rejects.toMatchObject({ code: "not_found" });
   });
@@ -214,11 +221,11 @@ describe("delivery from the registered RPC handlers", () => {
     await create();
     const ask = { id: "1", clientMutationId: "ask", question: "Does this scale?", commentPins: [pin] };
     expect(await harness.callRpc("ask", ask)).toMatchObject({
-      decision: { status: "in_progress" }, toastMessage: "✓ Question sent to design",
+      decision: { status: "in_progress" }, toastMessage: "✓ Question queued for design",
     });
     await harness.callRpc("ask", ask);
     expect(await harness.callRpc("reject", { id: "1", reason: "Try type only" })).toMatchObject({
-      decision: { status: "in_progress" }, toastMessage: "✓ Redirect sent to design",
+      decision: { status: "in_progress" }, toastMessage: "✓ Redirect queued for design",
     });
     await harness.callRpc("reject", { id: "1", reason: "Stop", close: true });
     expect((await get()).status).toBe("decided");
@@ -320,5 +327,471 @@ describe("delivery from the registered RPC handlers", () => {
     expect(harness.experimental_rpcInvalidations).toHaveLength(4);
     for (const tags of harness.experimental_rpcInvalidations)
       expect(tags).toEqual(expect.arrayContaining([TAGS.decision(id), TAGS.healthProject(ctx.projectId), TAGS.counts]));
+  });
+
+  it("formats copy edits, structured redirects (rethink/refine + tags), and delivers sketches multimodally with fallback", async () => {
+    const png1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const { harness, create, get } = fixture(false);
+    await create();
+
+    // 1. Structured reject with rethink + critique tags + copy edits + sketchDataUri and blank reason
+    const rejectResult = await harness.callRpc("reject", {
+      id: "1",
+      reason: "",
+      direction: "rethink",
+      tags: ["too_wordy", "off_brand"],
+      copyEdits: [
+        { optionId: "tin", slotId: "cta", label: "CTA", before: "Start", after: "Open" },
+        { optionId: null, slotId: "title", label: "Title", before: "Old", after: "New" },
+        { optionId: null, slotId: "noop", label: "Noop", before: "Same", after: "Same" },
+      ],
+      sketchDataUri: png1x1,
+    }) as { decision: DecisionDetail; delivery: { status: string; channel: string } };
+
+    expect(rejectResult.delivery).toMatchObject({ status: "delivered", channel: "thread" });
+    expect(rejectResult.decision.sketchUrl).toMatch(/^\/api\/v1\/plugins\/agent-loop\/http\/asset\?id=art_/);
+    expect(rejectResult.decision.copyEdits).toHaveLength(2);
+
+    const firstSend = harness.sdk.callsTo("threads.send")[0][0] as {
+      input: Array<{ type: string; text?: string; path?: string }>;
+    };
+    expect(firstSend.input).toHaveLength(2);
+    expect(firstSend.input[0].type).toBe("text");
+    expect(firstSend.input[0].text).toContain("Direction: Rethink from scratch — drop this layout and propose a new approach.");
+    expect(firstSend.input[0].text).toContain("Issues: Too wordy, Off-brand");
+    expect(firstSend.input[0].text).toContain('Copy edit [Option A / cta]: "Start" -> "Open"');
+    expect(firstSend.input[0].text).toContain('Copy edit [title]: "Old" -> "New"');
+    expect(firstSend.input[0].text).not.toContain("noop");
+    expect(firstSend.input[1]).toMatchObject({ type: "localImage", path: expect.stringMatching(/\.png$/) });
+
+    // 2. Refine direction + provider rejects localImage -> falls back cleanly to text-only with URL
+    let sendAttempt = 0;
+    harness.sdk.stub("threads.send", async (args: { input: Array<{ type: string }> }) => {
+      sendAttempt++;
+      if (args.input.some(part => part.type === "localImage")) {
+        throw new Error("Image input unsupported by model");
+      }
+      return { ok: true, delivery: "queued" };
+    });
+
+    const refineResult = await harness.callRpc("reject", {
+      id: "1",
+      direction: "refine",
+      sketchDataUri: png1x1,
+    }) as { delivery: { status: string; channel: string } };
+    expect(refineResult.delivery).toMatchObject({ status: "delivered", channel: "thread" });
+    expect(sendAttempt).toBe(2);
+    const fallbackCall = harness.sdk.callsTo("threads.send").at(-1)![0] as {
+      input: Array<{ type: string; text?: string }>;
+    };
+    expect(fallbackCall.input).toHaveLength(1);
+    expect(fallbackCall.input[0].text).toContain("Direction: Refine — keep the current approach and address the feedback.");
+    expect(fallbackCall.input[0].text).toContain(`Sketch attachment failed. Open the image here: ${rejectResult.decision.sketchUrl!}`);
+
+    // 3. sendComments with copy edits only (no pins) delivers cleanly
+    const commentsResult = await harness.callRpc("sendComments", {
+      decisionId: "1",
+      copyEdits: [{ optionId: "bold", slotId: "headline", label: "Headline", before: "Draft", after: "Ship" }],
+    }) as { toastMessage: string };
+    expect(commentsResult.toastMessage).toBe("✓ Queued 1 copy edit for Helen");
+    const commentsCall = harness.sdk.callsTo("threads.send").at(-1)![0] as { input: Array<{ text: string }> };
+    expect(commentsCall.input[0].text).toContain('Copy edit [Option B / headline]: "Draft" -> "Ship"');
+
+    // 4. decide includes copy edits and serves saved sketch via /http/asset
+    await harness.callRpc("decide", {
+      id: "1",
+      optionId: "bold",
+      copyEdits: [{ optionId: "bold", slotId: "cta", label: "CTA", before: "Go", after: "Publish" }],
+    });
+    const decideCall = harness.sdk.callsTo("threads.send").at(-1)![0] as { input: Array<{ text: string }> };
+    expect(decideCall.input[0].text).toContain('Copy edit [Option B / cta]: "Go" -> "Publish"');
+
+    const stored = await get("1");
+    const assetRes = await harness.fetchHttp("GET", stored.sketchUrl!.replace("/api/v1/plugins/agent-loop/http", ""));
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get("content-type")).toBe("image/png");
+  });
+
+  it("includes only the sketch asset URL in Crew RPC replies without leaking local paths, and sanitizes storage errors", async () => {
+    const png1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const userRoot = "/" + "Users";
+    const { harness, create, calls, get, responses } = fixture(true);
+    await create({ subject: `Review ~/Documents/Client's Project Finch, then update ${userRoot}/alice/.bb/plugins/private-example/assets/brief.pdf` });
+
+    await harness.callRpc("reject", {
+      id: "1",
+      reason: `Compare ~/Downloads/Example.com - Project Finch.pdf, ~/Downloads/Example.com, Project Finch.pdf, file:///srv/Client's%20Project%20Finch.pdf, http://localhost:5173/@fs${userRoot}/alice/Client's%20Project%20Finch.pdf, 'file:///srv/Client's%20Finch.pdf', ~/Documents/Brief, Project Finch.pdf, ~/Documents/Clients, Q4/Brief; v1.2 {Q4}!.pdf, ~/Library/Application\\ Support/ProjectFinch/Final\\ Proof.pdf, ${userRoot}/alice/Client\\'s\\ Docs/Proposal\\ \\(v2\\)/brief.pdf, ~/Documents/Client's Project Finch, ~/Documents/Design for Project Finch, ~/Documents/Sales & Marketing, ${userRoot}/alice/.bb/plugins/private-example/assets/brief.pdf, ${userRoot}/名/企画/秘密.png, ~/Documents/O'Brien's Brief.pdf, ~/Library/Mobile Documents/com~apple~CloudDocs/Finch/brief.pdf, and proofs/private-name.png`,
+      direction: "rethink",
+      tags: ["ai_slop", "too_generic"],
+      copyEdits: [
+        { optionId: "tin", slotId: "src", label: "Source", before: `Line 1\nOpen ~/Documents/Client's Project Finch, then update the header.\nCheck ~/Downloads/Example.com - Project Finch.pdf, ~/Downloads/Example.com, Project Finch.pdf, file:///srv/Client's%20Project%20Finch.pdf, http://localhost:5173/@fs${userRoot}/alice/Client's%20Project%20Finch.pdf, 'file:///srv/Client's%20Finch.pdf', ~/Documents/Brief, Project Finch.pdf, ~/Documents/Clients, Q4/Brief; v1.2 {Q4}!.pdf, ~/Library/Application\\ Support/ProjectFinch/Final\\ Proof.pdf, ${userRoot}/alice/Client\\'s\\ Docs/Proposal\\ \\(v2\\)/brief.pdf, ~/Documents/O'Brien's Brief.pdf, ${userRoot}/alice/.bb/plugins/private-example/assets/brief.pdf, ~/Documents/Sales & Marketing, ~/Documents/Design for Project Finch/, ~/Documents/Design for Project Finch/drafts/v2, ~/Documents/Proposal for Finch.pdf, ~/Library/Mobile Documents/com~apple~CloudDocs/Finch/brief.pdf, [/srv/Projects (Draft)/draft.html], proofs/private-name.png, proofs/企画/秘密.png, '../proofs/private.pdf', or file:///srv/private/a.png\nUse Save / Cancel instead of Yes / No.`, after: "Line 1\nOpen docs" },
+      ],
+      commentPins: [{ xPct: 10, yPct: 20, text: `Check line 2\n/srv/Projects (Draft)/pin.png, ${userRoot}/名/企画/秘密.png, and proofs/pin-ref.png` }],
+      sketchDataUri: png1x1,
+    });
+
+    const sent = calls("sendMessage")[0];
+    expect(sent.subject).toBe("Review [redacted path], then update [redacted path]");
+    expect(sent.subject).not.toContain("Finch");
+    expect(sent.subject).not.toContain("Client's");
+    expect(sent.subject).not.toContain("private-example");
+    expect(sent.subject).not.toContain("/plugins/");
+    expect(sent.body).toContain("Issues: AI slop, Too generic");
+    expect(sent.body).toContain("Sketch: /api/v1/plugins/agent-loop/http/asset?id=art_");
+    expect(sent.body).toContain("[redacted path], then update the header.");
+    expect(sent.body).toContain("Use Save / Cancel instead of Yes / No.");
+    expect(sent.body).not.toContain("Finch");
+    expect(sent.body).not.toContain("Q4");
+    expect(sent.body).not.toContain("v1.2");
+    expect(sent.body).not.toContain("Application");
+    expect(sent.body).not.toContain("Support");
+    expect(sent.body).not.toContain("Final");
+    expect(sent.body).not.toContain("Client");
+    expect(sent.body).not.toContain("O'Brien");
+    expect(sent.body).not.toContain("private-example");
+    expect(sent.body).not.toContain("Design for");
+    expect(sent.body).not.toContain("Sales & Marketing");
+    expect(sent.body).not.toContain("drafts/v2");
+    expect(sent.body).not.toContain("Proposal");
+    expect(sent.body).not.toContain("CloudDocs");
+    expect(sent.body).not.toContain("brief.pdf");
+    expect(sent.body).not.toContain("Projects (Draft)");
+    expect(sent.body).not.toContain("private-name.png");
+    expect(sent.body).not.toContain("秘密.png");
+    expect(sent.body).not.toContain("pin-ref.png");
+    expect(sent.body).not.toContain("/srv/private/");
+    expect(sent.body).not.toContain("pin.png");
+    expect(sent.body).not.toContain("private.pdf");
+    expect(sent.body).not.toContain("file://");
+    expect(sent.body).not.toContain("Sketch file:");
+    expect(sent.body).not.toMatch(/\/var\/|\/tmp\/|\/assets\//);
+    // Local SQLite record remains intact
+    expect((await get("1")).copyEdits[0].before).toContain("Projects (Draft)/draft.html");
+
+    // Multiline copy edit & pin paths (including parenthesized and relative paths) are also redacted in Crew mergeAction notes
+    const { harness: mergeHarness, responses: mergeResponses, calls: mergeCalls } = fixture(true);
+    mergeResponses.listCrews = { crews: [{ projectId: ctx.projectId, name: "publishing" }] };
+    mergeResponses.listMerges = { merges: [{ id: "mr-multiline", crew: seat.crew, base: "main", branch: "cover", state: "open" }] };
+    await mergeHarness.callRpc("syncNow", {});
+    await mergeHarness.callRpc("decide", {
+      id: "1",
+      optionId: "approve",
+      note: "Ship after fixing\n/srv/Projects (Draft)/merge.ts and proofs/private-name.png",
+      copyEdits: [{ optionId: "approve", slotId: "cta", label: "CTA", before: "Header\n/srv/private/copy.md", after: "Ship" }],
+      commentPins: [{ xPct: 5, yPct: 5, text: "Pin line 1\nfile:///srv/private/pin2.png" }],
+    });
+    const mergeNoteSent = mergeCalls("mergeAction")[0].note;
+    expect(mergeNoteSent).toContain("[redacted path]");
+    expect(mergeNoteSent).not.toContain("Projects (Draft)");
+    expect(mergeNoteSent).not.toContain("private-name.png");
+    expect(mergeNoteSent).not.toContain("/srv/private/");
+    expect(mergeNoteSent).not.toContain("file://");
+
+    // Oversized Crew sendComments (>20,000 chars) preserves Sketch URL and distinguishes queued:truncated vs truncated
+    const bigEdits = Array.from({ length: 10 }, (_, idx) => ({
+      optionId: "tin",
+      slotId: `slot_${idx}`,
+      label: `Slot ${idx}`,
+      before: "A".repeat(1200),
+      after: "B".repeat(1200),
+    }));
+    const queuedTruncated = await harness.callRpc("sendComments", {
+      decisionId: "1",
+      copyEdits: bigEdits,
+      sketchDataUri: png1x1,
+    }) as { delivery: { status: string; detail: string }; toastMessage: string };
+    expect(queuedTruncated.delivery).toMatchObject({ status: "delivered", detail: "queued:truncated" });
+    expect(queuedTruncated.toastMessage).toBe("✓ Queued abbreviated feedback for design (full details saved)");
+    expect((await get("1")).events.at(-1)?.summary).toBe("Queued abbreviated feedback");
+    const crewTruncatedBody = calls("sendMessage").at(-1)!.body;
+    expect(crewTruncatedBody.length).toBeLessThanOrEqual(20_000);
+    expect(crewTruncatedBody).toContain("Truncated. Full decision, edits, and pins: bb loop show 1 --json");
+    expect(crewTruncatedBody).toContain("Sketch: /api/v1/plugins/agent-loop/http/asset?id=art_");
+
+    responses.sendMessage = { messages: [{ id: "m2", status: "delivered" }], error: null };
+    const sentTruncated = await harness.callRpc("sendComments", {
+      decisionId: "1",
+      note: "Second pass",
+      copyEdits: bigEdits,
+      sketchDataUri: png1x1,
+    }) as { delivery: { status: string; detail: string }; toastMessage: string };
+    expect(sentTruncated.delivery).toMatchObject({ status: "delivered", detail: "truncated" });
+    expect(sentTruncated.toastMessage).toBe("✓ Sent abbreviated feedback to design (full details saved)");
+    expect((await get("1")).events.at(-1)?.summary).toBe("Sent abbreviated feedback");
+
+    // Crew error containing a local filesystem path is sanitized before persisting deliveryError
+    harness.sdk.stub("plugins.callRpc", async () => ({
+      error: "Failed to open /srv/private/crew.sock: ENOENT",
+      messages: [],
+    }));
+    const failed = await harness.callRpc("decide", { id: "1", optionId: "bold" }) as {
+      decision: DecisionDetail;
+      delivery: { status: string; detail: string };
+    };
+    expect(failed.delivery.status).toBe("failed");
+    expect(failed.delivery.detail).toBe("Delivery failed. Check BB server logs for details.");
+    expect(failed.decision.deliveryError).toBe("Delivery failed. Check BB server logs for details.");
+    expect(failed.delivery.detail).not.toContain("/srv/private");
+
+    // Safe validation errors surface cleanly without exposing internals
+    await expect(harness.callRpc("reject", {
+      id: "1",
+      sketchDataUri: "data:image/svg+xml;base64,PHN2Zy8+",
+    })).rejects.toThrow("Use a base64 PNG, JPEG, or WebP sketch.");
+
+    // Unexpected filesystem errors never leak local paths
+    const { bb: isolatedBb, harness: isolatedHarness } = createFakePluginHost({ pluginId: "agent-loop" });
+    onTestFinished(() => isolatedHarness.dispose());
+    const db = isolatedBb.storage.database();
+    isolatedBb.storage.migrate(db, [...MIGRATIONS]);
+    const isolatedStore = new DecisionStore(db);
+    const created = isolatedStore.createDecision({
+      projectId: "p", projectName: "Demo", agentName: "bot", sourceKind: "native_async",
+      subject: "Check", header: "Pick?", visualArtifact: { kind: "markdown", markdown: "ok" },
+      options: [
+        { id: "a", key: "A", label: "A", summary: "A", notes: null, recommended: false, votes: 0, preview: null },
+        { id: "b", key: "B", label: "B", summary: "B", notes: null, recommended: false, votes: 0, preview: null },
+      ],
+    });
+    const ioError = Object.assign(new Error("EACCES: permission denied, open '/srv/private/assets/foo.png'"), {
+      code: "EACCES", syscall: "open", path: "/srv/private/assets/foo.png",
+    });
+    const brokenDelivery = createDelivery(isolatedBb, isolatedStore, {
+      saveSketchDataUri: async () => { throw ioError; },
+    } as never);
+    await expect(brokenDelivery.reject({ id: created.id, sketchDataUri: png1x1, close: false }))
+      .rejects.toThrow("Could not save the sketch image. Try again.");
+  });
+
+  it("propagates truncation detail and abbreviated toast on bridged free-text answers over 4,096 chars", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "agent-loop",
+      sdk: {
+        threads: {
+          interactions: {
+            resolve: async () => ({ status: "resolved" }) as never,
+          },
+        },
+      },
+    });
+    onTestFinished(() => harness.dispose());
+    const db = bb.storage.database();
+    bb.storage.migrate(db, [...MIGRATIONS]);
+    const store = new DecisionStore(db);
+    const delivery = createDelivery(bb, store);
+    const created = store.createDecision({
+      projectId: "p", projectName: "Demo", threadId: "thr_1", agentName: "Helen",
+      sourceKind: "bb_interaction", sourceRef: "int_1",
+      subject: "Long form", header: "Pick one?",
+      visualArtifact: { kind: "markdown", markdown: "ok" },
+      options: [
+        { id: "a", key: "A", label: "Alpha", summary: "A", notes: null, recommended: false, votes: 0, preview: null },
+        { id: "b", key: "B", label: "Beta", summary: "B", notes: null, recommended: false, votes: 0, preview: null },
+      ],
+      interaction: { kind: "user_question", questionId: "q1", allowFreeText: true },
+    });
+    const res = await delivery.decide({
+      id: created.id,
+      optionId: "a",
+      note: "X".repeat(3800),
+      copyEdits: [{ optionId: "a", slotId: "hero", label: "Hero", before: "Old".repeat(200), after: "New".repeat(200) }],
+    });
+    expect(res.delivery).toEqual({ status: "delivered", channel: "interaction", detail: "truncated" });
+    expect(res.toastMessage).toBe("✓ Sent abbreviated feedback to Helen (full details saved)");
+  });
+
+  it("reports Approval recorded. Feedback delivery failed. when bridged approval succeeds but follow-up message fails", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "agent-loop",
+      sdk: {
+        threads: {
+          interactions: {
+            resolve: async () => ({ status: "resolved" }) as never,
+          },
+          send: async () => { throw new Error("Thread offline"); },
+        },
+      },
+    });
+    onTestFinished(() => harness.dispose());
+    const db = bb.storage.database();
+    bb.storage.migrate(db, [...MIGRATIONS]);
+    const store = new DecisionStore(db);
+    const delivery = createDelivery(bb, store);
+    const created = store.createDecision({
+      projectId: "p", projectName: "Demo", threadId: "thr_1", agentName: "Helen",
+      sourceKind: "bb_interaction", sourceRef: "int_app",
+      subject: "Run build", header: "Allow command?",
+      visualArtifact: { kind: "markdown", markdown: "ok" },
+      options: [
+        { id: "allow_once", key: "A", label: "Allow once", summary: "Run once", notes: null, recommended: true, votes: 0, preview: null },
+        { id: "deny", key: "B", label: "Deny", summary: "Block", notes: null, recommended: false, votes: 0, preview: null },
+      ],
+      interaction: { kind: "approval" },
+    });
+    const res = await delivery.decide({ id: created.id, optionId: "allow_once", note: "Keep logs clean" });
+    expect(res.decision.status).toBe("decided");
+    expect(res.delivery).toEqual({
+      status: "failed",
+      channel: "interaction",
+      detail: "Approval recorded. Feedback delivery failed.",
+    });
+    expect(res.decision.deliveryError).toBe("Approval recorded. Feedback delivery failed.");
+    expect(res.toastMessage).toBe("Approval recorded. Feedback delivery failed.");
+
+    const denied = store.createDecision({
+      projectId: "p", projectName: "Demo", threadId: "thr_1", agentName: "Helen",
+      sourceKind: "bb_interaction", sourceRef: "int_deny",
+      subject: "Run build", header: "Allow command?",
+      visualArtifact: { kind: "markdown", markdown: "ok" },
+      options: [
+        { id: "allow_once", key: "A", label: "Allow once", summary: "Run once", notes: null, recommended: true, votes: 0, preview: null },
+        { id: "deny", key: "B", label: "Deny", summary: "Block", notes: null, recommended: false, votes: 0, preview: null },
+      ],
+      interaction: { kind: "approval" },
+    });
+    const denyRes = await delivery.decide({ id: denied.id, optionId: "deny", note: "Skip destructive step" });
+    expect(denyRes.delivery).toEqual({
+      status: "failed",
+      channel: "interaction",
+      detail: "Denial recorded. Feedback delivery failed.",
+    });
+    expect(denyRes.toastMessage).toBe("Denial recorded. Feedback delivery failed.");
+  });
+
+  it("reports pending when bridged approval, denial, or answer is still resolving and follow-up feedback delivery fails", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "agent-loop",
+      sdk: {
+        threads: {
+          interactions: {
+            resolve: async () => ({ status: "resolving" }) as never,
+          },
+          send: async () => { throw new Error("Thread offline"); },
+        },
+      },
+    });
+    onTestFinished(() => harness.dispose());
+    const db = bb.storage.database();
+    bb.storage.migrate(db, [...MIGRATIONS]);
+    const store = new DecisionStore(db);
+    const delivery = createDelivery(bb, store);
+
+    const approval = store.createDecision({
+      projectId: "p", projectName: "Demo", threadId: "thr_1", agentName: "Helen",
+      sourceKind: "bb_interaction", sourceRef: "int_app_pending",
+      subject: "Run build", header: "Allow command?",
+      visualArtifact: { kind: "markdown", markdown: "ok" },
+      options: [
+        { id: "allow_once", key: "A", label: "Allow once", summary: "Run once", notes: null, recommended: true, votes: 0, preview: null },
+        { id: "deny", key: "B", label: "Deny", summary: "Block", notes: null, recommended: false, votes: 0, preview: null },
+      ],
+      interaction: { kind: "approval" },
+    });
+    const appRes = await delivery.decide({ id: approval.id, optionId: "allow_once", note: "Keep logs clean" });
+    expect(appRes.delivery).toEqual({
+      status: "failed",
+      channel: "interaction",
+      detail: "Approval pending. Feedback delivery failed.",
+    });
+    expect(appRes.toastMessage).toBe("Approval pending. Feedback delivery failed.");
+
+    const denial = store.createDecision({
+      projectId: "p", projectName: "Demo", threadId: "thr_1", agentName: "Helen",
+      sourceKind: "bb_interaction", sourceRef: "int_deny_pending",
+      subject: "Run build", header: "Allow command?",
+      visualArtifact: { kind: "markdown", markdown: "ok" },
+      options: [
+        { id: "allow_once", key: "A", label: "Allow once", summary: "Run once", notes: null, recommended: true, votes: 0, preview: null },
+        { id: "deny", key: "B", label: "Deny", summary: "Block", notes: null, recommended: false, votes: 0, preview: null },
+      ],
+      interaction: { kind: "approval" },
+    });
+    const denyPendingRes = await delivery.decide({ id: denial.id, optionId: "deny", note: "Wait for review" });
+    expect(denyPendingRes.delivery).toEqual({
+      status: "failed",
+      channel: "interaction",
+      detail: "Denial pending. Feedback delivery failed.",
+    });
+    expect(denyPendingRes.toastMessage).toBe("Denial pending. Feedback delivery failed.");
+
+    const question = store.createDecision({
+      projectId: "p", projectName: "Demo", threadId: "thr_1", agentName: "Helen",
+      sourceKind: "bb_interaction", sourceRef: "int_q_pending",
+      subject: "Choose mode", header: "Pick one?",
+      visualArtifact: { kind: "markdown", markdown: "ok" },
+      options: [
+        { id: "fast", key: "A", label: "Fast", summary: "Fast mode", notes: null, recommended: true, votes: 0, preview: null },
+        { id: "safe", key: "B", label: "Safe", summary: "Safe mode", notes: null, recommended: false, votes: 0, preview: null },
+      ],
+      interaction: { kind: "user_question", questionId: "q1", allowFreeText: false },
+    });
+    const qRes = await delivery.decide({ id: question.id, optionId: "fast", note: "Extra detail" });
+    expect(qRes.delivery).toEqual({
+      status: "failed",
+      channel: "interaction",
+      detail: "Answer pending. Feedback delivery failed.",
+    });
+    expect(qRes.toastMessage).toBe("Answer pending. Feedback delivery failed.");
+  });
+
+  it("preserves queued and queued:truncated follow-up delivery receipts on bridged approvals", async () => {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "agent-loop",
+      sdk: {
+        threads: {
+          interactions: {
+            resolve: async () => ({ status: "resolved" }) as never,
+          },
+          send: async () => ({ ok: true, delivery: "queued" }),
+        },
+        plugins: {
+          callRpc: async () => ({ messages: [{ id: "m1", status: "queued" }], error: null }),
+        },
+      },
+    });
+    onTestFinished(() => harness.dispose());
+    const db = bb.storage.database();
+    bb.storage.migrate(db, [...MIGRATIONS]);
+    const store = new DecisionStore(db);
+    const delivery = createDelivery(bb, store);
+
+    const threadApproval = store.createDecision({
+      projectId: "p", projectName: "Demo", threadId: "thr_1", agentName: "Helen",
+      sourceKind: "bb_interaction", sourceRef: "int_app_queued",
+      subject: "Run build", header: "Allow command?",
+      visualArtifact: { kind: "markdown", markdown: "ok" },
+      options: [
+        { id: "allow_once", key: "A", label: "Allow once", summary: "Run once", notes: null, recommended: true, votes: 0, preview: null },
+        { id: "deny", key: "B", label: "Deny", summary: "Block", notes: null, recommended: false, votes: 0, preview: null },
+      ],
+      interaction: { kind: "approval" },
+    });
+    const queuedRes = await delivery.decide({ id: threadApproval.id, optionId: "allow_once", note: "Watch stderr" });
+    expect(queuedRes.delivery).toEqual({ status: "delivered", channel: "interaction", detail: "queued" });
+    expect(queuedRes.toastMessage).toBe("✓ Queued for Helen");
+    expect(queuedRes.decision.events.at(-1)?.summary).toBe("Queued");
+
+    const crewApproval = store.createDecision({
+      projectId: "p", projectName: "Demo", threadId: "thr_2", memberAddress: seat.address, agentName: "design",
+      sourceKind: "bb_interaction", sourceRef: "int_app_qtrunc",
+      subject: "Run build", header: "Allow command?",
+      visualArtifact: { kind: "markdown", markdown: "ok" },
+      options: [
+        { id: "allow_once", key: "A", label: "Allow once", summary: "Run once", notes: null, recommended: true, votes: 0, preview: null },
+        { id: "deny", key: "B", label: "Deny", summary: "Block", notes: null, recommended: false, votes: 0, preview: null },
+      ],
+      interaction: { kind: "approval" },
+    });
+    const bigEdits = Array.from({ length: 10 }, (_, idx) => ({
+      optionId: "allow_once",
+      slotId: `slot_${idx}`,
+      label: `Slot ${idx}`,
+      before: "A".repeat(1200),
+      after: "B".repeat(1200),
+    }));
+    const qTruncRes = await delivery.decide({ id: crewApproval.id, optionId: "allow_once", copyEdits: bigEdits });
+    expect(qTruncRes.delivery).toEqual({ status: "delivered", channel: "interaction", detail: "queued:truncated" });
+    expect(qTruncRes.toastMessage).toBe("✓ Queued abbreviated feedback for design (full details saved)");
+    expect(qTruncRes.decision.events.at(-1)?.summary).toBe("Queued abbreviated feedback");
   });
 });

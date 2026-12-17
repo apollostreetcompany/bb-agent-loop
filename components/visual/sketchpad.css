@@ -1,0 +1,56 @@
+[data-al-root] .al-sketchpad {
+  display: flex; flex-direction: column; gap: 10px; width: 100%; height: 100%; min-height: 0;
+  padding: 12px; background: var(--al-surface); border-radius: 12px;
+}
+[data-al-root] .al-sketch-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+[data-al-root] .al-sketch-group {
+  display: inline-flex; align-items: center; gap: 3px; padding: 3px;
+  border: 1px solid var(--al-line); border-radius: 999px; background: var(--al-secondary);
+}
+[data-al-root] .al-sketch-group .al-action {
+  min-height: 26px; padding: 3px 9px; font-size: 12px; border-radius: 999px; gap: 5px;
+}
+[data-al-root] .al-sketch-group .al-action .al-icon { width: 14px; height: 14px; }
+[data-al-root] .al-sketch-group .al-action[aria-pressed="true"] {
+  background: var(--al-surface); color: var(--al-ink); box-shadow: var(--al-low);
+}
+[data-al-root] .al-swatch {
+  width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--al-surface);
+  box-shadow: 0 0 0 1px var(--al-stroke); flex: none; padding: 0;
+  transition: transform var(--al-ease), box-shadow var(--al-ease);
+}
+[data-al-root] .al-swatch[data-color="ink"] { background: #161616; }
+[data-al-root] .al-swatch[data-color="blue"] { background: #2563EB; }
+[data-al-root] .al-swatch[data-color="red"] { background: #DC2626; }
+[data-al-root] .al-swatch[aria-pressed="true"] {
+  transform: scale(1.1); box-shadow: 0 0 0 2px var(--al-selected-border);
+}
+[data-al-root] .al-sketch-stage {
+  flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden;
+  background: var(--al-canvas); border: 1px solid var(--al-line); border-radius: 12px; padding: 10px;
+}
+[data-al-root] .al-sketch-canvas {
+  width: 100%; height: auto; max-width: 900px; max-height: 100%; aspect-ratio: 900 / 520;
+  display: block; background: #ffffff; border-radius: 8px; box-shadow: var(--al-low);
+  cursor: crosshair; touch-action: none;
+}
+[data-al-root] .al-sketch-canvas[data-tool="eraser"] { cursor: cell; }
+[data-al-root] .al-sketch-footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+}
+[data-al-root] .al-sketch-status {
+  font-size: 12px; color: var(--al-muted); min-width: 0; overflow-wrap: anywhere;
+}
+[data-al-root] .al-sketch-status[role="alert"] { color: var(--al-expired-fg); font-weight: 500; }
+[data-al-root] .al-sketch-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+[data-al-root] .al-sketch-actions .al-primary { min-height: 32px; padding: 5px 12px; font-size: 13px; }
+[data-al-root].al-sketch-dialog {
+  position: fixed; inset: 0; z-index: 55; display: grid; place-items: center; padding: 20px;
+  background: rgba(15, 18, 24, 0.45); outline: none;
+}
+[data-al-root].al-sketch-dialog > .al-sketchpad {
+  width: min(940px, 100%); height: min(660px, 90dvh); box-shadow: var(--al-shadow);
+  border: 1px solid var(--al-line);
+}

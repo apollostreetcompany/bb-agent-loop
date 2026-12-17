@@ -100,6 +100,7 @@
   position: absolute; right: 9px; bottom: 9px; background: var(--al-surface); border: 1px solid var(--al-line);
   color: var(--al-ink); border-radius: 8px; box-shadow: var(--al-low); transition: opacity var(--al-ease);
 }
+[data-al-root] .al-stage-edit { right: 45px; }
 [data-al-root] .al-choice .al-enlarge { top: 7px; right: 7px; bottom: auto; min-height: 25px; width: 25px; }
 @media (hover: hover) {
   [data-al-root] .al-choice:not(:hover,:focus-within) .al-enlarge { opacity: 0; }
@@ -145,6 +146,39 @@
   display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; flex: none; gap: 8px;
   padding: 14px 20px; background: var(--al-secondary); border-top: 1px solid var(--al-line);
 }
+[data-al-root] .al-actions[data-stacked="true"] { flex-direction: column; align-items: stretch; gap: 10px; }
+[data-al-root] .al-actions-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; width: 100%; }
+[data-al-root] .al-actions-row > .al-action:first-child { margin-right: 1px; }
+[data-al-root] .al-actions-row > .al-action:nth-child(2) { margin-right: auto; }
+[data-al-root] .al-actions-row .al-field { flex: 1 1 120px; min-width: 0; }
+[data-al-root] .al-redirect-drawer { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+[data-al-root] .al-redirect-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+[data-al-root] .al-redirect-dir {
+  display: inline-flex; align-items: center; gap: 3px; padding: 3px; border-radius: 10px; background: var(--al-current);
+}
+[data-al-root] .al-dir-btn {
+  min-height: 28px; padding: 4px 10px; border-radius: 8px; font-size: 12px; font-weight: 500;
+  color: var(--al-body); transition: background-color var(--al-ease), color var(--al-ease);
+}
+[data-al-root] .al-dir-btn:hover { color: var(--al-ink); }
+[data-al-root] .al-dir-btn[aria-pressed="true"] {
+  background: var(--al-surface); color: var(--al-ink); box-shadow: var(--al-low);
+}
+[data-al-root] .al-sketch-trigger {
+  min-height: 28px; padding: 4px 10px; font-size: 12px; border: 1px solid var(--al-stroke);
+  background: var(--al-surface); color: var(--al-ink); border-radius: 9px; gap: 5px;
+}
+[data-al-root] .al-sketch-trigger .al-icon { width: 13px; height: 13px; }
+[data-al-root] .al-critique-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+[data-al-root] .al-chip {
+  min-height: 27px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 500;
+  color: var(--al-body); background: var(--al-surface); border: 1px solid var(--al-stroke);
+  transition: background-color var(--al-ease), border-color var(--al-ease), color var(--al-ease);
+}
+[data-al-root] .al-chip:hover { background: var(--al-hover); color: var(--al-ink); }
+[data-al-root] .al-chip[aria-pressed="true"] {
+  background: var(--al-selected-bg); border-color: var(--al-selected-border); color: var(--al-rec-fg);
+}
 [data-al-root] .al-reverse-hint { display: block; margin-top: 14px; color: var(--al-muted); }
 [data-al-root] .al-actions .al-action { padding-inline: 5px; }
 [data-al-root] .al-actions > .al-action:first-child { margin-right: 1px; }
@@ -180,11 +214,28 @@
 [data-al-root] .al-history > p, [data-al-root] .al-history details { padding-top: 8px; }
 [data-al-root] .al-history p { margin: 4px 0; }
 [data-al-root] .al-history summary { cursor: pointer; }
+[data-al-root] .al-history-edits { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; }
+[data-al-root] .al-history-edits strong { font-size: 12px; font-weight: 600; color: var(--al-ink); }
+[data-al-root] .al-history-edits ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+[data-al-root] .al-history-edits li { font-size: 12px; color: var(--al-body); overflow-wrap: anywhere; }
+[data-al-root] .al-history-edits del { color: var(--al-muted); }
+[data-al-root] .al-history-edits ins { color: var(--al-rec-fg); text-decoration: none; font-weight: 500; }
+[data-al-root] .al-history-sketch { margin: 10px 0 0; display: inline-flex; flex-direction: column; gap: 4px; }
+[data-al-root] .al-history-sketch img {
+  max-width: 240px; max-height: 150px; border-radius: 8px; border: 1px solid var(--al-line);
+  background: #ffffff; object-fit: contain;
+}
+[data-al-root] .al-history-sketch figcaption { font-size: 12px; color: var(--al-muted); }
 [data-al-root] .al-actions.al-floating {
   align-self: center; justify-content: center; flex-wrap: nowrap; margin: 10px auto 20px; border-radius: 16px;
   max-width: calc(100% - 14px); background: var(--al-surface); box-shadow: var(--al-pill-shadow); padding: 5px;
   border: 1px solid var(--al-line); gap: 4px;
 }
+[data-al-root] .al-actions.al-floating[data-stacked="true"] {
+  flex-wrap: wrap; width: min(100%, 540px); padding: 12px; gap: 10px;
+}
+[data-al-root] .al-actions.al-floating[data-stacked="true"] .al-actions-row { flex-wrap: nowrap; gap: 6px; }
+[data-al-root] .al-actions.al-floating[data-stacked="true"] .al-actions-row > .al-primary { order: 0; }
 [data-al-root] .al-actions.al-floating:has(input) { width: min(100%, 500px); padding: 7px; }
 [data-al-root] .al-actions.al-floating .al-field { min-width: 0; flex: 1; }
 [data-al-root] .al-actions.al-floating button[type="submit"] { flex: none; white-space: nowrap; }

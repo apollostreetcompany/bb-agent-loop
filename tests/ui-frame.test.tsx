@@ -239,4 +239,156 @@ describe("preview frames", () => {
     inspect.unmount();
     expect(mini.container.querySelectorAll("iframe")).toHaveLength(4);
   });
+
+  it("supports inline copy editing via edit-mode, copy-edit, Escape revert, leaf fallback, and copy-reset", () => {
+    const page = {
+      kind: "html" as const,
+      inlineHtml: `
+        <h1 data-copy-slot="hero-title" data-copy-label="Hero headline">Ship faster</h1>
+        <p>Plain paragraph</p>
+        <ul><li><p>Nested paragraph</p></li></ul>
+        <a href="https://example.com">Read more</a>
+      `,
+    };
+    const onCopyEdit = vi.fn();
+    const onCopyEditError = vi.fn();
+    const slot = render(<Frame cacheKey="edit-bridge" artifact={page} title="Editable" editMode
+      onCopyEdit={onCopyEdit} onCopyEditError={onCopyEditError} />);
+    const frame = slot.getByTitle("Editable") as HTMLIFrameElement;
+    const child = frame.contentWindow!;
+    const doc = child.document;
+    const send = vi.spyOn(child.parent, "postMessage").mockImplementation(() => {});
+    doc.open();
+    doc.write(frame.srcdoc);
+    doc.close();
+    doc.dispatchEvent(new Event("DOMContentLoaded"));
+
+    // Enable editMode inside the sandboxed document from parent only.
+    child.dispatchEvent(new MessageEvent("message", {
+      data: { jsonrpc: "2.0", method: "ui/notifications/edit-mode", params: { enabled: true } },
+      source: child.parent,
+    }));
+    expect(doc.documentElement.dataset.bbEditMode).toBe("true");
+    const h1 = doc.querySelector("h1")!;
+    const p = doc.querySelectorAll("p")[0]!;
+    const li = doc.querySelector("li")!;
+    const link = doc.querySelector("a")!;
+    expect(p.getAttribute("data-bb-editable")).toBe("true");
+    expect(li.getAttribute("data-bb-editable")).toBeNull(); // Has block child <p>, skipped.
+    expect(link.getAttribute("data-bb-editable")).toBe("true");
+
+    // Click explicit data-copy-slot, edit text, commit on Enter.
+    h1.click();
+    expect(h1.getAttribute("contenteditable")).toBe("true");
+    h1.textContent = "Ship calmer";
+    h1.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    expect(h1.hasAttribute("contenteditable")).toBe(false);
+    expect(send).toHaveBeenCalledWith({
+      jsonrpc: "2.0",
+      method: "ui/notifications/copy-edit",
+      params: { slotId: "hero-title", label: "Hero headline", before: "Ship faster", after: "Ship calmer" },
+    }, "*");
+
+    // Click again, edit, then press Escape to revert without emitting.
+    send.mockClear();
+    h1.click();
+    h1.textContent = "Discard me";
+    h1.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(h1.textContent).toBe("Ship calmer");
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ method: "ui/notifications/copy-edit" }), "*");
+
+    // Re-edit back to original emits before === after so host drops the diff.
+    h1.click();
+    h1.textContent = "Ship faster";
+    h1.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    expect(send).toHaveBeenCalledWith({
+      jsonrpc: "2.0",
+      method: "ui/notifications/copy-edit",
+      params: { slotId: "hero-title", label: "Hero headline", before: "Ship faster", after: "Ship faster" },
+    }, "*");
+
+    // Leaf text fallback works on untagged link and prevents navigation.
+    send.mockClear();
+    const clickEvt = new MouseEvent("click", { bubbles: true, cancelable: true });
+    link.dispatchEvent(clickEvt);
+    expect(clickEvt.defaultPrevented).toBe(true);
+    expect(link.getAttribute("contenteditable")).toBe("true");
+    link.textContent = "See docs";
+    link.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    expect(send).toHaveBeenCalledWith({
+      jsonrpc: "2.0",
+      method: "ui/notifications/copy-edit",
+      params: { slotId: "a-1", label: "Link", before: "Read more", after: "See docs" },
+    }, "*");
+
+    // copy-reset restores edited leaf back to original text.
+    child.dispatchEvent(new MessageEvent("message", {
+      data: { jsonrpc: "2.0", method: "ui/notifications/copy-reset", params: {} },
+      source: child.parent,
+    }));
+    expect(link.textContent).toBe("Read more");
+
+    // Host listener enforces source === contentWindow && origin === "null".
+    const msg = {
+      jsonrpc: "2.0",
+      method: "ui/notifications/copy-edit",
+      params: { slotId: "hero-title", label: "Hero headline", before: "Ship faster", after: "Ship calmer" },
+    };
+    act(() => {
+      window.dispatchEvent(new MessageEvent("message", { source: window, origin: "null", data: msg }));
+      window.dispatchEvent(new MessageEvent("message", { source: child, origin: "https://evil.test", data: msg }));
+    });
+    expect(onCopyEdit).not.toHaveBeenCalled();
+    act(() => {
+      window.dispatchEvent(new MessageEvent("message", { source: child, origin: "null", data: msg }));
+    });
+    expect(onCopyEdit).toHaveBeenCalledExactlyOnceWith({
+      slotId: "hero-title", label: "Hero headline", before: "Ship faster", after: "Ship calmer",
+    });
+
+    // Oversized (>4,000 char) copy edits report a clear error instead of silently dropping.
+    act(() => {
+      window.dispatchEvent(new MessageEvent("message", {
+        source: child,
+        origin: "null",
+        data: {
+          jsonrpc: "2.0",
+          method: "ui/notifications/copy-edit",
+          params: { slotId: "hero-title", label: "Hero headline", before: "Ship faster", after: "x".repeat(4001) },
+        },
+      }));
+    });
+    expect(onCopyEdit).toHaveBeenCalledTimes(1);
+    expect(onCopyEditError).toHaveBeenCalledExactlyOnceWith("Copy edits are limited to 4,000 characters.");
+  });
+
+  it("layers #bb-project-theme right after #bb-theme without clobbering dark mode or changing fallback", async () => {
+    const none = render(<Frame cacheKey="theme-none" artifact={html} title="NoTheme"
+      projectTheme={{ lightCss: "", darkCss: "", customCss: "", source: "none" }} />);
+    const plainDoc = new DOMParser().parseFromString((none.getByTitle("NoTheme") as HTMLIFrameElement).srcdoc, "text/html");
+    expect(plainDoc.head.querySelector("#bb-project-theme")).toBeNull();
+    none.unmount();
+
+    const themed = render(<Frame cacheKey="theme-file" artifact={html} title="Themed"
+      projectTheme={{
+        lightCss: "--background:#faf8f5;--primary:#2563eb;",
+        darkCss: "--background:#111110;--primary:#60a5fa;",
+        customCss: ".cta{border-radius:10px}",
+        source: "file",
+      }} />);
+    const frame = themed.getByTitle("Themed") as HTMLIFrameElement;
+    const initialSrcDoc = frame.srcdoc;
+    const parsed = new DOMParser().parseFromString(initialSrcDoc, "text/html");
+    const baseStyle = parsed.head.querySelector("#bb-theme")!;
+    const projectStyle = parsed.head.querySelector("#bb-project-theme")!;
+    expect(projectStyle).not.toBeNull();
+    expect(baseStyle.nextElementSibling).toBe(projectStyle);
+    expect(projectStyle.textContent).toContain("html:not(.dark){--background:#faf8f5;--primary:#2563eb;}");
+    expect(projectStyle.textContent).toContain("html.dark{--background:#111110;--primary:#60a5fa;}");
+    expect(projectStyle.textContent).toContain(".cta{border-radius:10px}");
+
+    // Toggling host dark mode does not regenerate srcDoc.
+    await act(async () => { document.documentElement.classList.add("dark"); });
+    expect((themed.getByTitle("Themed") as HTMLIFrameElement).srcdoc).toBe(initialSrcDoc);
+  });
 });

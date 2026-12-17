@@ -321,4 +321,20 @@ describe("bb loop", () => {
       excerpt: "Auto context line",
     });
   });
+
+  it("sanitizes local filesystem paths from unexpected SDK errors in CLI output", async () => {
+    const { harness } = start();
+    harness.sdk.stub("threads.get", async () => {
+      throw new Error("Could not read /srv/private/session.db");
+    });
+    const res = await harness.runCli(
+      ["ask", "--subject", "S", "--header", "Header?", "--options-json", "[]", "--artifact-json", "{}", "--json"],
+      { threadId: "thr_design" },
+    );
+    expect(res.exitCode).toBe(1);
+    const parsed = JSON.parse(res.stdout);
+    expect(parsed.ok).toBe(false);
+    expect(parsed.error.message).toBe("Command failed.");
+    expect(res.stdout).not.toContain("/srv/private");
+  });
 });

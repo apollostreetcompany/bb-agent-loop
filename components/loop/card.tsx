@@ -1,19 +1,33 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import {
   experimental_copyToClipboard, experimental_useAppPanel, experimental_usePluginId, experimental_useQuestionFormHost, Markdown,
   useBbNavigate, type PluginPendingInteractionProps,
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import { cn } from "../../lib/utils";
-import type { DecisionDetail, DecisionOption } from "../../lib/contract";
+import {
+  CRITIQUE_TAG_LABELS, type CopyEditDiff, type CritiqueTag, type DecisionDetail, type DecisionOption,
+  type RedirectDirection,
+} from "../../lib/contract";
+import { usePortalScopeProps } from "../../lib/portal-scope";
 import { hasAnchorTarget, setPendingAnchor } from "../shared/anchor";
 import { Agent, Tool, decisionCopy, sameCopy, useClock, useKeys } from "../shared/controls";
+import { useProjectPreviewTheme } from "../shared/decisions";
 import { Icon } from "../ui/icon";
-import { Inspect } from "../visual/inspect";
+import { imageSource } from "../visual/artifact";
+import { copyEditLabel, DraftBar } from "../visual/draft-bar";
+import type { CopyEditNotification } from "../visual/frame";
+import { Inspect, type InspectMode } from "../visual/inspect";
+import { readImageFileAsDataUri, Sketchpad } from "../visual/sketchpad";
 import { currentChoice, defaultOption, HistoryBanner, keepsOwnArtifact, Options, showsVideo, visibleArtifact } from "./options";
 import { consumeRestoredDraft, flushPendingPick } from "./undo-queue";
-import { useDispatch, type Intent } from "./use-dispatch";
+import { useDispatch, type Intent, type SubmitOptions } from "./use-dispatch";
 import "./card.css";
+
+const CRITIQUE_TAGS: readonly CritiqueTag[] = [
+  "too_wordy", "too_busy", "wrong_tone", "off_brand", "ai_slop", "too_generic",
+];
 
 type Editor = "note" | "ask" | "reject";
 type CardProps = {
@@ -106,6 +120,20 @@ function History({ d }: { d: DecisionDetail }) {
   return <div className="al-history">
     {d.humanNote && <p>{d.humanNote}</p>}
     {d.reversalMessage && <p>{d.reversalMessage}</p>}
+    {!!d.copyEdits.length && <div className="al-history-edits" data-testid="persisted-copy-edits">
+      <strong>Copy edits ({d.copyEdits.length})</strong>
+      <ul>
+        {d.copyEdits.map((edit, i) => (
+          <li key={`${edit.optionId ?? "main"}:${edit.slotId}:${i}`}>
+            <span>{copyEditLabel(edit, d.options)}:</span> <del>{edit.before}</del> <span aria-hidden>→</span> <ins>{edit.after}</ins>
+          </li>
+        ))}
+      </ul>
+    </div>}
+    {d.sketchUrl && imageSource(d.sketchUrl) && <figure className="al-history-sketch" data-testid="persisted-sketch">
+      <img src={d.sketchUrl} alt="Attached sketch" loading="lazy" decoding="async" referrerPolicy="no-referrer" />
+      <figcaption>Attached sketch</figcaption>
+    </figure>}
     {d.progressLines.map((line, i) => <div key={i} data-step={line.kind}>
       <Icon name={line.kind === "thinking" ? "Loader" : line.kind === "reply" ? "MessageCircle" : "Check"} className="al-icon" />
       <span>{line.text}</span>
@@ -139,11 +167,14 @@ function PendingKeys({ choose, submit, cancel, enabled }: {
 
 export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, onAdvance, onJump, pending,
   oneClick = false, hasNext = false, fullscreen, onFullChange }: CardProps) {
+  const scope = usePortalScopeProps();
   const inbox = surface === "inbox";
   const popup = surface === "popup";
   const [localInspect, showInspect] = useState(false);
   const full = fullscreen ?? localInspect;
   const setFull = onFullChange ?? showInspect;
+  const [inspectMode, setInspectMode] = useState<InspectMode>("interact");
+  const [sketchOpen, setSketchOpen] = useState(false);
   const container = useRef<HTMLDivElement>(null);
   const [sideView, showSplit] = useState(inbox);
   const [narrow, setNarrow] = useState(false);
@@ -165,6 +196,13 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
   const [drafts, setDrafts] = useState(() => ({
     note: restored.current?.note ?? "", ask: "", reject: "", message: "",
   }));
+  const [copyEdits, setCopyEdits] = useState<CopyEditDiff[]>([]);
+  const copyEditsRef = useRef<CopyEditDiff[]>([]);
+  copyEditsRef.current = copyEdits;
+  const [copyResetKey, setCopyResetKey] = useState(0);
+  const [direction, setDirection] = useState<RedirectDirection | null>(null);
+  const [tags, setTags] = useState<CritiqueTag[]>([]);
+  const [sketchDataUri, setSketchDataUri] = useState<string | null>(null);
   const field = useRef<HTMLInputElement>(null);
   const navigate = useBbNavigate();
   const panel = experimental_useAppPanel();
@@ -173,7 +211,13 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
   const chosen = currentChoice(d);
   const selectedId = selection?.version === d.version && selection.status === d.status ? selection.id : defaultOption(d);
   const selected = d.options.find(o => o.id === selectedId);
+  const activeArtifact = visibleArtifact(d, selected);
+  const hasHtmlArtifact = d.visualArtifact.kind === "html" || d.agentUpdateArtifact?.kind === "html" ||
+    d.options.some(o => o.preview?.kind === "html");
+  const projectTheme = useProjectPreviewTheme(d.projectId, hasHtmlArtifact);
   const historical = d.status === "expired" || d.status === "decided" || d.status === "withdrawn";
+  const readOnly = d.status === "decided" || d.status === "reversed" || d.status === "withdrawn";
+  const canMutateArtifacts = !readOnly && d.status !== "expired";
   const reversing = historical && d.status !== "withdrawn" && !!selected && selected.id !== chosen;
   const ship = d.variant === "ship";
   const activeEditor = !historical && d.status !== "reversed" && (editor ?? (d.variant === "stage" ? "note" : null));
@@ -189,15 +233,82 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
   const owner = surface === "loop" ? "loop" : "popup";
 
   const { submit, card, actions, receipt, failure, busy, advance, undo } = useDispatch(d, () => {
-    if (full) setFull(false);
+    if (full) { setFull(false); setInspectMode("interact"); }
+    setSketchOpen(false);
     showMore(false);
   }, onAdvance, pending);
+
+  function handleCopyEditError(message: string) {
+    toast.error(message, { position: "top-center" });
+  }
+  function handleCopyEdit(optionId: string | null, item: CopyEditNotification) {
+    if (item.before.length > 4000 || item.after.length > 4000) {
+      toast.error("Copy edits are limited to 4,000 characters.", { position: "top-center" });
+      return;
+    }
+    const current = copyEditsRef.current;
+    const exists = current.some(entry => entry.optionId === optionId && entry.slotId === item.slotId);
+    const filtered = current.filter(entry => !(entry.optionId === optionId && entry.slotId === item.slotId));
+    if (item.before === item.after) {
+      copyEditsRef.current = filtered;
+      setCopyEdits(filtered);
+      return;
+    }
+    if (!exists && current.length >= 50) {
+      toast.error("Limit of 50 copy edits per decision reached.", { position: "top-center" });
+      return;
+    }
+    const updated = [...filtered, {
+      optionId, slotId: item.slotId, label: item.label, before: item.before, after: item.after,
+    }];
+    copyEditsRef.current = updated;
+    setCopyEdits(updated);
+  }
+  function resetCopyEdits() {
+    copyEditsRef.current = [];
+    setCopyEdits([]);
+    setCopyResetKey(k => k + 1);
+  }
+  function toggleDirection(next: RedirectDirection) {
+    setDirection(current => current === next ? null : next);
+  }
+  function toggleTag(tag: CritiqueTag) {
+    setTags(current => current.includes(tag) ? current.filter(t => t !== tag) : [...current, tag]);
+  }
+  function clearFeedbackDrafts() {
+    copyEditsRef.current = [];
+    setCopyEdits([]);
+    setDirection(null);
+    setTags([]);
+    setSketchDataUri(null);
+  }
+  function closeEditor() {
+    if (editor === "reject") {
+      setDirection(null);
+      setTags([]);
+      setDrafts(current => ({ ...current, reject: "" }));
+    }
+    edit(null);
+  }
+  function handleRejectPaste(event: ClipboardEvent) {
+    const items = Array.from(event.clipboardData?.items ?? []);
+    const imageItem = items.find(item => item.type.startsWith("image/"));
+    const file = imageItem?.getAsFile() ?? Array.from(event.clipboardData?.files ?? []).find(f => f.type.startsWith("image/"));
+    if (!file) return;
+    event.preventDefault();
+    void readImageFileAsDataUri(file).then(
+      uri => setSketchDataUri(uri),
+      err => toast.error(err instanceof Error ? err.message : "Image couldn’t be attached.", { position: "top-center" }),
+    );
+  }
 
   function select(id: string | null) { pick({ id, status: d.status, version: d.version }); }
   function quickPick(option: DecisionOption) {
     if (busy || receipt || d.status !== "open") return;
     const savedNote = drafts.note;
     const savedOptionId = option.id;
+    const savedCopyEdits = copyEdits;
+    const savedSketch = sketchDataUri;
     select(option.id);
     const restore = () => {
       consumeRestoredDraft(d.id);
@@ -206,11 +317,21 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
         setDrafts(current => ({ ...current, note: savedNote }));
         edit("note");
       }
+      if (savedCopyEdits.length) {
+        copyEditsRef.current = savedCopyEdits;
+        setCopyEdits(savedCopyEdits);
+      }
+      if (savedSketch) setSketchDataUri(savedSketch);
     };
     void submit("decide", option, savedNote, {
       undoable: true, owner, hasNext, onUndo: restore, onFail: restore,
+      copyEdits: savedCopyEdits, sketchDataUri: savedSketch,
     }).then(ok => {
-      if (ok) { edit(null); setDrafts(current => ({ ...current, note: "" })); }
+      if (ok) {
+        edit(null);
+        setDrafts(current => ({ ...current, note: "" }));
+        clearFeedbackDrafts();
+      }
     });
   }
   function choose(index: number, allowInstant = false) {
@@ -223,7 +344,11 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
     select(option.id);
     return true;
   }
-  function inspect(id: string | null) { select(id); setFull(true); }
+  function inspect(id: string | null, mode: InspectMode = "interact") {
+    select(id);
+    setInspectMode(mode);
+    setFull(true);
+  }
   function focusEditor(kind: Editor) {
     if (d.status === "reversed" || d.status === "withdrawn") return;
     if (!historical) edit(kind);
@@ -253,22 +378,33 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
     navigate.toThread(d.threadId, { split: true });
   }
 
+  const hasRedirectPayload = !!text.trim() || !!direction || tags.length > 0 || copyEdits.length > 0 || !!sketchDataUri;
   const disabled = busy || !!receipt || d.status === "reversed" || d.status === "withdrawn" ||
     (intent === "message" && (d.status !== "expired" || !text.trim())) ||
-    (intent === "decide" && !selected) || (intent === "ask" && !text.trim());
+    (intent === "decide" && !selected) || (intent === "ask" && !text.trim()) ||
+    (intent === "reject" && !ship && !hasRedirectPayload);
   function commit() {
     if (disabled) return;
-    void submit(intent, selected, text).then(ok => {
-      if (ok) { edit(null); setDrafts(current => ({ ...current, [draft]: "" })); }
+    const submitOpts: SubmitOptions = intent === "reject"
+      ? { direction: direction ?? undefined, tags, copyEdits, sketchDataUri }
+      : intent === "decide"
+        ? { copyEdits, sketchDataUri }
+        : {};
+    void submit(intent, selected, text, submitOpts).then(ok => {
+      if (ok) {
+        edit(null);
+        setDrafts(current => ({ ...current, [draft]: "" }));
+        if (intent === "reject" || intent === "decide") clearFeedbackDrafts();
+      }
     });
   }
 
-  useKeys(!pending && !full, (key, e) => {
+  useKeys(!pending && !full && !sketchOpen, (key, e) => {
     if (e.target instanceof Element && e.target.closest(".al-inspect") && key === "escape") return false;
     if (key === "escape") {
       if (more) showMore(false);
       else if (context) showContext(false);
-      else if (editor) edit(null);
+      else if (editor) closeEditor();
       else onClose();
       return true;
     }
@@ -282,7 +418,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
       onStep(["j", "arrowright", "arrowdown"].includes(key) ? 1 : -1);
       return true;
     }
-    if (key === " " || key === "f" || key === "i") { setFull(true); return true; }
+    if (key === " " || key === "f" || key === "i") { setInspectMode("interact"); setFull(true); return true; }
     if (key === "c" && (e.shiftKey || !d.options.some(o => o.key.toLowerCase() === "c"))) {
       showContext(!context);
       return true;
@@ -321,11 +457,20 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
   const contextControl = <button type="button" className="al-action al-catch" aria-expanded={context} title="Catch me up (Shift+C)"
     onClick={() => showContext(!context)}><Icon name="Sparkles" className="al-icon" /> Catch me up</button>;
   const inspectProps = {
-    decision: d, artifact: visibleArtifact(d, selected), option: selected, actions, fullscreen: full,
-    onOption: select, onFull: () => setFull(true), onClose: () => full ? setFull(false) : showSplit(false),
+    decision: d, artifact: activeArtifact, option: selected, actions, fullscreen: full,
+    initialMode: inspectMode, projectTheme, copyEdits, copyResetKey, sketchDataUri,
+    onCopyEdit: handleCopyEdit, onCopyEditError: handleCopyEditError, onResetCopyEdits: resetCopyEdits, onSketchChange: setSketchDataUri,
+    onOption: select,
+    onFull: (mode?: InspectMode) => { if (mode) setInspectMode(mode); setFull(true); },
+    onClose: () => {
+      if (full) { setFull(false); setInspectMode("interact"); }
+      else showSplit(false);
+    },
     onSend: (note: string) => {
       if (d.status === "expired") void submit("message", selected, note.trim() || "See my pinned comments.");
-      else void submit("comments", selected, note);
+      else void submit("comments", selected, note, { copyEdits, sketchDataUri }).then(ok => {
+        if (ok) clearFeedbackDrafts();
+      });
     },
   };
   const input = <input ref={field} className="al-field" value={text} maxLength={4000} placeholder={prompt}
@@ -335,7 +480,11 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.altKey) { e.preventDefault(); commit(); }
     }} />;
   const canReverse = d.options.some(o => o.id !== chosen);
-  const footer = <form className={cn("al-actions", inbox && "al-floating")} onSubmit={e => { e.preventDefault(); commit(); }}>
+  const isReject = activeEditor === "reject";
+  const attachesDrafts = intent === "decide" || intent === "reject";
+  const hasCardAttachments = attachesDrafts && (copyEdits.length > 0 || !!sketchDataUri) && (isReject || (!split && !full));
+  const isStacked = isReject || hasCardAttachments;
+  const actionControls = <>
     {d.status === "reversed" || d.status === "withdrawn" ? <button type="button" className="al-action" onClick={onClose}>Back to Inbox</button> :
       historical ? <>
         {(reversing || d.status === "expired") && input}
@@ -345,7 +494,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
         {intent !== "ask" && intent !== "reject" &&
           <button type="button" className="al-action" onClick={() => focusEditor("ask")}>Ask</button>}
         {activeEditor ? input : <button type="button" className="al-action" onClick={() => focusEditor("note")}>Note</button>}
-        {editor && <Tool name="X" label="Close editor" onClick={() => edit(null)} />}
+        {editor && <Tool name="X" label="Close editor" onClick={closeEditor} />}
         {!editor && <button type="button" className={d.variant === "stage" ? "al-action" : "al-outline"} onClick={() => focusEditor("reject")}>
           {ship ? "Not yet" : "None of these"}
         </button>}
@@ -355,10 +504,40 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
         data-testid={reversing ? "reversal-cta" : ship && d.options.length === 1 ? `option-${selected?.key}` : undefined}>
         {label} <kbd aria-hidden className="al-return">⏎</kbd>
       </button>}
+  </>;
+  const footer = <form className={cn("al-actions", inbox && "al-floating")}
+    data-reject={isReject || undefined} data-stacked={isStacked || undefined}
+    onPaste={isReject ? handleRejectPaste : undefined}
+    onSubmit={e => { e.preventDefault(); commit(); }}>
+    {isReject && <div className="al-redirect-drawer" data-testid="redirect-drawer">
+      <div className="al-redirect-top">
+        <div className="al-redirect-dir" role="group" aria-label="Redirect direction">
+          <button type="button" className="al-dir-btn" aria-pressed={direction === "refine"}
+            onClick={() => toggleDirection("refine")}>Refine</button>
+          <button type="button" className="al-dir-btn" aria-pressed={direction === "rethink"}
+            onClick={() => toggleDirection("rethink")}>Rethink from scratch</button>
+        </div>
+        <button type="button" className="al-action al-sketch-trigger" onClick={() => setSketchOpen(true)}>
+          <Icon name="Pencil" className="al-icon" /> Sketch / paste
+        </button>
+      </div>
+      <div className="al-critique-chips" role="group" aria-label="Critique reasons">
+        {CRITIQUE_TAGS.map(tag => (
+          <button key={tag} type="button" className="al-chip" aria-pressed={tags.includes(tag)}
+            onClick={() => toggleTag(tag)}>{CRITIQUE_TAG_LABELS[tag]}</button>
+        ))}
+      </div>
+    </div>}
+    {hasCardAttachments && <DraftBar copyEdits={copyEdits} options={d.options} onResetCopyEdits={resetCopyEdits}
+      sketchDataUri={sketchDataUri} onRemoveSketch={() => setSketchDataUri(null)} />}
+    {isStacked ? <div className="al-actions-row">{actionControls}</div> : actionControls}
   </form>;
 
+  const imageBackgroundUrl = activeArtifact.kind === "image" && imageSource(activeArtifact.assetUrl)
+    ? activeArtifact.assetUrl : undefined;
+
   return <div ref={container} className={cn("al-decision", inbox && "al-detail")} data-surface={surface} data-split={split && !receipt}>
-    {pending && <PendingKeys choose={choose} submit={commit} cancel={onClose} enabled={!full && !receipt} />}
+    {pending && <PendingKeys choose={choose} submit={commit} cancel={onClose} enabled={!full && !receipt && !sketchOpen} />}
     <div className="al-card-column">
       {!inbox && <div className="al-folder">
         <Agent peek name={d.agentName} providerId={d.providerId} />
@@ -374,6 +553,7 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
               <div className="al-more" onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) showMore(false); }}>
                 <Tool name="MoreHorizontal" label="More actions" aria-expanded={more} onClick={() => showMore(!more)} />
                 {more && <div className="al-menu" onClick={() => showMore(false)}>
+                  {canMutateArtifacts && activeArtifact.kind === "html" && <button type="button" onClick={() => inspect(selected?.id ?? null, "edit")}>Edit copy</button>}
                   {d.threadId && <button type="button" onClick={jumpToContext} title={jumpLabel} aria-label={jumpLabel}>Jump to context</button>}
                   {d.threadId && <button type="button" onClick={openAgent}>Open BB Thread</button>}
                   <button type="button" onClick={copyLink}>Copy link</button>
@@ -408,6 +588,8 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
               {d.threadId && <button type="button" className="al-action" onClick={openAgent}>Open thread</button>}
             </div>}
             <Options decision={d} title={title} selected={selected} select={select} inspect={inspect} split={split}
+              readOnly={!canMutateArtifacts} projectTheme={projectTheme} copyResetKey={copyResetKey}
+              onCopyEdit={handleCopyEdit} onCopyEditError={handleCopyEditError}
               instantCompare={instantCompare} oneClickStage={oneClickStage} onQuickPick={quickPick} />
             {historical && !reversing && canReverse && d.status !== "withdrawn" && <small className="al-reverse-hint">Pick another option above to reverse</small>}
             {inbox && !narrow && !split && <button className="al-outline" type="button" onClick={() => showSplit(true)}>Side view</button>}
@@ -418,5 +600,16 @@ export function DecisionCard({ decision: d, surface, onClose, onStep, onSwitch, 
       </div>
     </div>
     {!receipt && (split || full) && <Inspect {...inspectProps} />}
+    {sketchOpen && <Dialog.Root open onOpenChange={open => { if (!open) setSketchOpen(false); }}>
+      <Dialog.Portal>
+        <Dialog.Content {...scope} data-al-root="" className="al-sketch-dialog" data-testid="sketch-dialog"
+          aria-describedby={undefined}>
+          <Dialog.Title className="sr-only">Sketch or paste visual feedback</Dialog.Title>
+          <Sketchpad backgroundUrl={imageBackgroundUrl} initialSketchUri={sketchDataUri}
+            onAttach={uri => { setSketchDataUri(uri); setSketchOpen(false); }}
+            onCancel={() => setSketchOpen(false)} />
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>}
   </div>;
 }

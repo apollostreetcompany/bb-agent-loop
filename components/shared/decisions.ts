@@ -51,6 +51,14 @@ export function usePreviews(keys: string[]) {
     contract: rpcContract, method: "getDecisionsByIds", keys: Array.from(new Set(keys.filter(Boolean))).slice(0, 50),
   }).data;
 }
+export function useProjectPreviewTheme(projectId: string | null | undefined, enabled = true) {
+  return experimental_useRpcQuery({
+    contract: rpcContract,
+    method: "getProjectPreviewTheme",
+    input: { projectId: projectId || "" },
+    enabled: enabled && !!projectId,
+  }).data;
+}
 
 function predictDetail(cache: Cache, id: string, update: (current: DecisionDetail) => DecisionDetail) {
   cache.update("getDecision", { id }, ({ decision }) => ({ decision: decision && update(decision) }));
@@ -100,7 +108,7 @@ function predictCounts(counts: DecisionCounts, before: DecisionCounts, d: Decisi
 }
 
 function summaryOf(d: DecisionDetail): DecisionSummary {
-  const { visualArtifact, options, commentPins, contextMarkdown, fallbackOptionId, humanNote,
+  const { visualArtifact, options, commentPins, copyEdits, sketchUrl, contextMarkdown, fallbackOptionId, humanNote,
     agentUpdateArtifact, events, deliveryError, progressLines, ...row } = d;
   return row;
 }

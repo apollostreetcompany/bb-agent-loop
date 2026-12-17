@@ -1,6 +1,8 @@
 import { memo, useLayoutEffect, useRef, useState } from "react";
 import type { DecisionDetail, DecisionOption } from "../../lib/contract";
 import { Artifact, keyFor } from "../visual/artifact";
+import type { CopyEditNotification, PreviewThemeInput } from "../visual/frame";
+import type { InspectMode } from "../visual/inspect";
 import { sameCopy, Tool } from "../shared/controls";
 import { Icon } from "../ui/icon";
 
@@ -62,15 +64,21 @@ type OptionProps = {
   title: string;
   selected?: DecisionOption;
   select: (id: string) => void;
-  inspect: (id: string | null) => void;
+  inspect: (id: string | null, mode?: InspectMode) => void;
   split: boolean;
+  readOnly?: boolean;
+  projectTheme?: PreviewThemeInput | null;
+  copyResetKey?: number;
+  onCopyEdit?: (optionId: string | null, edit: CopyEditNotification) => void;
+  onCopyEditError?: (message: string) => void;
   instantCompare?: boolean;
   oneClickStage?: boolean;
   onQuickPick?: (option: DecisionOption) => void;
 };
 
 export const Options = memo(function Options({
-  decision: d, title, selected, select, inspect, split, instantCompare = false, oneClickStage = false, onQuickPick,
+  decision: d, title, selected, select, inspect, split, readOnly = false, projectTheme, copyResetKey = 0, onCopyEdit, onCopyEditError,
+  instantCompare = false, oneClickStage = false, onQuickPick,
 }: OptionProps) {
   const compare = !split && d.variant === "compare" && d.options.length > 1 && d.options.length <= 3 && !showsVideo(d) && !keepsOwnArtifact(d);
   const ship = d.variant === "ship" && d.options.length <= 1;
@@ -109,7 +117,8 @@ export const Options = memo(function Options({
         onMouseEnter={instantCompare ? () => setHoveredId(o.id) : undefined}
         onMouseLeave={instantCompare ? () => setHoveredId(cur => cur === o.id ? null : cur) : undefined}>
         <div className="al-thumbnail" inert>
-          <Artifact artifact={o.preview ?? d.visualArtifact} cacheKey={keyFor(d, o)} title={title} thumbnail />
+          <Artifact artifact={o.preview ?? d.visualArtifact} cacheKey={keyFor(d, o)} title={title}
+            thumbnail projectTheme={projectTheme} />
         </div>
         <button type="button" data-al-pick="" className="al-pick"
           onClick={() => instantCompare && onQuickPick ? onQuickPick(o) : select(o.id)}
@@ -128,7 +137,12 @@ export const Options = memo(function Options({
       </div>)}
     </div> : <>
       {!split && <div className="al-stage" data-ship={ship} data-kind={stage.kind}>
-        <Artifact artifact={stage} title={title} cacheKey={keyFor(d, selected)} />
+        <Artifact artifact={stage} title={title} cacheKey={keyFor(d, selected)}
+          readOnly={readOnly} projectTheme={projectTheme} copyResetKey={copyResetKey}
+          onCopyEdit={!readOnly && onCopyEdit ? (edit => onCopyEdit(selected?.id ?? null, edit)) : undefined}
+          onCopyEditError={!readOnly ? onCopyEditError : undefined} />
+        {!readOnly && stage.kind === "html" && <Tool name="Type" className="al-enlarge al-stage-edit" label="Edit copy"
+          onClick={e => { e.stopPropagation(); inspect(selected?.id ?? null, "edit"); }} />}
         <Tool name="Maximize2" className="al-enlarge" label="Full screen"
           onClick={e => { e.stopPropagation(); inspect(selected?.id ?? null); }} />
       </div>}

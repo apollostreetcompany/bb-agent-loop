@@ -1,0 +1,41 @@
+[data-al-root] .al-draft-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0;
+}
+[data-al-root] .al-copy-strip {
+  display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0;
+  padding: 5px 8px 5px 10px; border-radius: 10px; background: var(--al-rail);
+  border: 1px solid var(--al-line); font-size: 12px;
+}
+[data-al-root] .al-copy-strip-label {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  font-weight: 600; color: var(--al-ink); white-space: nowrap;
+}
+[data-al-root] .al-copy-strip-label .al-icon { width: 13px; height: 13px; color: var(--al-body); }
+[data-al-root] .al-copy-pills {
+  display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0;
+  overflow-x: auto; scrollbar-width: none;
+}
+[data-al-root] .al-copy-pill {
+  display: inline-flex; align-items: center; gap: 4px; flex: none; white-space: nowrap;
+  padding: 2px 7px; border-radius: 999px; background: var(--al-surface);
+  border: 1px solid var(--al-line); color: var(--al-ink); font-size: 12px;
+}
+[data-al-root] .al-copy-pill del { color: var(--al-muted); text-decoration: line-through; }
+[data-al-root] .al-copy-pill ins { color: var(--al-rec-fg); text-decoration: none; font-weight: 500; }
+[data-al-root] .al-copy-opt { color: var(--al-body); font-weight: 600; margin-right: 2px; }
+[data-al-root] .al-copy-arrow { color: var(--al-subtle); }
+[data-al-root] .al-copy-reset {
+  flex: none; min-height: 24px; padding: 2px 8px; font-size: 12px; border-radius: 7px;
+}
+[data-al-root] .al-sketch-chip {
+  display: inline-flex; align-items: center; gap: 7px; flex: none;
+  padding: 4px 6px 4px 5px; border-radius: 10px; background: var(--al-rail);
+  border: 1px solid var(--al-line); font-size: 12px; font-weight: 500; color: var(--al-ink);
+}
+[data-al-root] .al-sketch-chip img {
+  width: 34px; height: 22px; object-fit: cover; border-radius: 5px;
+  border: 1px solid var(--al-line); background: #ffffff; flex: none;
+}
+[data-al-root] .al-sketch-remove {
+  min-height: 22px; padding: 1px 7px; font-size: 12px; border-radius: 6px;
+}

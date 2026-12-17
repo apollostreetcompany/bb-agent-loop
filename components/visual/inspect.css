@@ -21,6 +21,7 @@
 [data-al-root] .al-inspect .al-icon { width: 14px; height: 14px; }
 [data-al-root] .al-devices .al-tool { width: 26px; min-height: 26px; }
 [data-al-root] .al-inspect-layout { position: relative; isolation: isolate; display: flex; gap: 16px; min-width: 0; min-height: 0; flex: 1; }
+[data-al-root] .al-inspect-drafts { flex: none; padding: 0 12px 10px; }
 [data-al-root] .al-inspect[data-full="false"] .al-inspect-layout { border-top: 1px solid var(--al-line); padding: 12px; }
 [data-al-root] .al-viewport {
   position: relative; flex: 1; min-width: 0; min-height: 0; isolation: isolate;
@@ -28,6 +29,14 @@
 }
 [data-al-root] .al-inspect[data-full="false"] .al-viewport { background: var(--al-surface); }
 [data-al-root] .al-viewport-scroll { position: absolute; inset: 0; border-radius: inherit; overflow: auto; overscroll-behavior: contain; padding: 0 0 68px; }
+[data-al-root] .al-viewport-scroll[hidden] { display: none; }
+[data-al-root] .al-draw-stage {
+  position: absolute; inset: 0; display: flex; justify-content: center; align-items: stretch;
+  padding: 14px 14px 72px; min-height: 0; overflow: auto;
+}
+[data-al-root] .al-draw-stage > .al-sketchpad {
+  max-width: 960px; max-height: 100%; border: 1px solid var(--al-line); box-shadow: var(--al-low);
+}
 [data-al-root] .al-inspect[data-full="true"] .al-viewport-scroll {
   display: grid; place-items: center; grid-template: minmax(min-content, 1fr) / minmax(0, 1fr);
   padding: 24px clamp(14px, 3cqi, 44px) 76px;
@@ -40,7 +49,7 @@
 [data-al-root] .al-plane[data-kind="preview_url"], [data-al-root] .al-plane[data-kind="preview_url"] .al-plane-content { height: 100%; min-height: 250px; }
 [data-al-root] .al-mode {
   position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 4px;
-  box-shadow: var(--al-pill-shadow); z-index: 2;
+  box-shadow: var(--al-pill-shadow); z-index: 2; white-space: nowrap; max-width: calc(100% - 24px);
 }
 [data-al-root] .al-mode button { display: flex; align-items: center; gap: 6px; border-radius: 999px; padding: 7px 12px; color: var(--al-body); font-size: 13px; font-weight: 500; }
 [data-al-root] .al-mode button[aria-pressed="true"], [data-al-root] .al-inspect-tools .al-action[aria-expanded="true"],
@@ -65,6 +74,7 @@
 @keyframes al-slide-in { from { transform: translateX(12px); opacity: 0; } }
 [data-al-root] .al-comments-bar { justify-content: space-between; padding: 11px 13px 11px 16px; }
 [data-al-root] .al-comment-list { flex: 1; min-height: 0; overflow: auto; padding: 8px 12px; }
+[data-al-root] .al-comment-empty { margin: 12px 4px; color: var(--al-muted); font-size: 13px; }
 [data-al-root] .al-comment { padding: 11px; margin-bottom: 10px; border: 1px solid var(--al-line); border-radius: 12px; }
 [data-al-root] .al-comment[data-focused="true"] { border-color: var(--al-stroke); box-shadow: var(--al-pill-shadow); }
 [data-al-root] .al-comment[data-resolved="true"] p { color: var(--al-muted); text-decoration: line-through; }

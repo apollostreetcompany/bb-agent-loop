@@ -20,6 +20,7 @@ describe("Loop artwork", () => {
       "ArrowRight", "ArrowUpRight", "ChevronDown", "ChevronUp", "ChevronLeft", "ChevronRight",
       "Check", "X", "Search", "MoreHorizontal", "Maximize2", "Loader", "Clock", "ThumbsUp",
       "Reply", "Undo2", "ImageOff", "GitCompare", "FileText", "Bot",
+      "Pencil", "Type", "Eraser", "Trash2", "ImagePlus", "Clipboard",
     ];
     const { container } = render(<>{names.map(name => <Icon key={name} name={name} />)}</>);
     expect(hostIcon).not.toHaveBeenCalled();

@@ -12,8 +12,166 @@ import type Database from "better-sqlite3";
 import { z } from "zod";
 import { visualArtifactSchema, visualCardItemSchema, type VisualArtifact } from "./contract";
 
+export class ArtifactInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ArtifactInputError";
+  }
+}
+
+const KNOWN_ROOTS = "(?:Users|home|var|tmp|private|etc|opt|srv|Volumes|Library|System|root|proc|dev|mnt|media|usr|bin|sbin)";
+const WORD = "\\p{L}\\p{N}\\p{M}";
+const APOS = "['\\u2019]";
+const EMBED_APOS = `(?<=[${WORD}])'(?=[${WORD}%\\/])`;
+const PAREN_CHUNK = `\\((?:[^()/\\\\\\r\\n"'` + "`" + `<>\\]\\uE000\\uE001]|(?<=[${WORD}])'(?=[${WORD}\\s%])){1,40}\\)`;
+const BRACKET_CHUNK = `\\[(?:[^\\[\\]/\\\\\\r\\n"'` + "`" + `<>\\uE000\\uE001]|(?<=[${WORD}])'(?=[${WORD}\\s%])){1,40}\\]`;
+const BRACE_CHUNK = `\\{(?:[^{}/\\\\\\r\\n"'` + "`" + `<>\\uE000\\uE001]|(?<=[${WORD}])'(?=[${WORD}\\s%])){1,40}\\}`;
+const GROUP_CHUNK = `(?:${PAREN_CHUNK}|${BRACKET_CHUNK}|${BRACE_CHUNK})`;
+const URL_EMBED_APOS = `(?<=[^\\s"'` + "`" + `<>\\]()\\[{}])'(?=[^\\s"'` + "`" + `<>\\]()\\[{}])`;
+const URL_PATH_ATOM = `(?:[^\\s"'` + "`" + `<>\\]()\\[{}]|${GROUP_CHUNK}|${URL_EMBED_APOS})`;
+const SAFE_URL_OR_ROUTE = new RegExp(
+  `(?:https?:\\/\\/${URL_PATH_ATOM}+|(?<=^|[\\s(\\["'` + "`" + `=,{])\\/(?:api\\/v1\\/plugins|plugins)\\/${URL_PATH_ATOM}+)`,
+  "giu",
+);
+const URL_EMBEDDED_LOCAL_PATH = new RegExp(
+  `(?:(?:\\/|%2f)@fs(?:\\/|%2f)|(?:\\/|%2f)${KNOWN_ROOTS}(?:\\/|%2f)|(?:\\/|%2f|=)[A-Za-z](?::|%3a)(?:\\/|\\\\|%2f|%5c)|file(?::|%3a)(?:\\/|%2f){2})`,
+  "i",
+);
+const SEG_CHAR = `[${WORD}_~#@$%=+&+,;!-]`;
+const SEG_START = `[${WORD}_#@$%=+&+-]`;
+const SHELL_ESC = `\\\\[\\s()\\[\\]{}'"\\u0026;,!#$@~]`;
+const CLAUSE_AFTER_COMMA = "(?:then|and|or|but|so|before|after|while|when|where|see|open|check|use|please|review|update|keep|send|compare|replace|try|make|fix|also|just|still|next|now|instead|otherwise|plus|except|without|with|from|for|to|in|on|at|if|unless|because|since|until|not|no)\\b";
+const EXT = "\\.[A-Za-z][A-Za-z0-9]{0,9}(?![A-Za-z0-9_/-])";
+function buildPathRules(allowShellEsc: boolean) {
+  const sep = allowShellEsc ? "\\/" : "[\\\\/]";
+  const esc = allowShellEsc ? `|${SHELL_ESC}` : "";
+  const segAtom = `(?:${SEG_CHAR}${esc}|\\.(?![A-Za-z])|(?<=[${WORD}])${APOS}(?=[${WORD}\\s\\\\/.]))`;
+  const simpleDir = `(?:${GROUP_CHUNK}|[${WORD}._~#@$%=+&+,;!-]${esc})(?:${GROUP_CHUNK}|[${WORD}._~#@$%=+&+,;!-]${esc}|(?<=[${WORD}])${APOS}(?=[${WORD}\\\\/]))*${sep}`;
+  const relStartDir = `(?:${GROUP_CHUNK}|[${WORD}._~#@$%=+&+-])(?:${GROUP_CHUNK}|[${WORD}._~#@$%=+&+,;!-]${esc}|(?<=[${WORD}])${APOS}(?=[${WORD}\\\\/]))*${sep}`;
+  const pathWord = `(?:${GROUP_CHUNK}|${SEG_START}${esc})(?:${GROUP_CHUNK}|${segAtom})*`;
+  const spacedDir = `(?:${simpleDir}|${pathWord}(?: ${pathWord}){1,6}${sep})`;
+  // Fail-closed tail for unquoted extensionless, non-slash-terminated local paths: stops at clause punctuation, sentence-ending ./:, EOL, or shielded routes.
+  const clauseAtom = `(?:${GROUP_CHUNK}${esc}|[^\\s/\\\\"'` + "`" + `<>\\]()\\[{}.,;:!?\\uE000\\uE001]|[.:](?=[^\\s,;!?\\])<>"'` + "`" + `\\uE000\\uE001])|(?<=[${WORD}])${APOS}(?=[${WORD}\\s\\\\/]))`;
+  const clauseSeg = `${clauseAtom}+`;
+  const clauseToken = `${clauseSeg}(?:${sep}${clauseSeg})*${sep}?`;
+  const failClosedSeg = `${clauseToken}(?: +${clauseToken})*`;
+  const singleFileExt = `(?:${GROUP_CHUNK}${esc}|[^\\s/\\\\"'` + "`" + `<>\\]()\\[{}.,\\uE000\\uE001]|\\.(?=[^\\s/\\\\"'` + "`" + `<>\\]()\\[{}.,\\uE000\\uE001])|(?<=[${WORD}])${APOS}(?=[${WORD}.]))+${EXT}`;
+  const commaInFile = `,(?!\\s*(?:${CLAUSE_AFTER_COMMA}|~\\/|\\.\\.?\\/|\\/|\\uE000))`;
+  const fileAtom = `(?:${GROUP_CHUNK}${esc}|[^\\s/\\\\"'` + "`" + `<>\\]()\\[{},\\uE000\\uE001]|${commaInFile}|(?<=[${WORD}])${APOS}(?=[${WORD}\\s.])| )`;
+  const spacedFileExt = `(?:${GROUP_CHUNK}|${SEG_START}${esc})${fileAtom}{0,120}${EXT}`;
+  const relSpacedFileExt = `(?:${GROUP_CHUNK}|${SEG_START}${esc})(?:${GROUP_CHUNK}|${segAtom})*(?: ${pathWord}){1,6}${EXT}`;
+  const finalSeg = `(?:${spacedFileExt}|${singleFileExt}|${failClosedSeg}|)`;
+  const relativeFilePath = `(?<![${WORD}_:/.-])${relStartDir}(?:${spacedDir})*(?:${singleFileExt}|${relSpacedFileExt})`;
+  return { spacedDir, finalSeg, relativeFilePath };
+}
+const POSIX_RULES = buildPathRules(true);
+const WIN_RULES = buildPathRules(false);
+function quotedPathBody(notQuote: string, extraChar = "") {
+  const ch = extraChar ? `(?:${notQuote}|${extraChar})` : notQuote;
+  const noSlash = notQuote.replace("[^", "[^/");
+  const seg = extraChar ? `(?:${noSlash}|${extraChar})` : noSlash;
+  return (
+    `(?:file:\\/\\/${ch}+` +
+    `|\\\\\\\\[${WORD}._-]+\\\\${ch}+` +
+    `|~\\/${ch}+` +
+    `|[A-Za-z]:[\\\\/]${ch}+` +
+    `|\\.\\.?\\/${ch}+` +
+    `|\\/${KNOWN_ROOTS}(?:\\/${ch}*)?` +
+    `|\\/(?:[^\\s/\\r\\n"'` + "`" + `]${seg}*\\/)+${ch}*` +
+    `|[${WORD}._@~+-](?:[${WORD}._@~+-]|${EMBED_APOS})*\\/(?:${seg}*\\/)*${ch}*${EXT})`
+  );
+}
+// Quoted full paths (may contain arbitrary spaces, apostrophes, and parentheses up to the closing quote).
+const QUOTED_LOCAL_PATH = new RegExp(
+  `(?:` +
+    `(")${quotedPathBody('[^\\r\\n"]')}"` +
+    `|(')${quotedPathBody("[^\\r\\n']", `(?:${EMBED_APOS}|\\\\')`)}'(?![${WORD}])` +
+    "|(`)" + quotedPathBody("[^\\r\\n`]") + "`" +
+  `)`,
+  "giu",
+);
+// Unquoted paths split into small, factored regexes (file:// & ../, POSIX rooted, Windows/UNC rooted, multi-segment absolute, and relative dir/file.ext) so V8 compiles in milliseconds.
+const POSIX_ROOTED_PREFIX =
+  `(?:(?<![${WORD}_~])~\\/` +
+  `|(?<![${WORD}_./:-])\\.\\.?\\/` +
+  `|(?<![${WORD}_/.-])(?<!:\\/\\/)\\/${KNOWN_ROOTS}\\/)`;
+const WIN_ROOTED_PREFIX = `(?:\\\\\\\\[${WORD}._-]+\\\\|[A-Za-z]:[\\\\/])`;
+const UNQUOTED_LOCAL_PATHS = [
+  new RegExp(`(?:file:\\/\\/${URL_PATH_ATOM}+|${URL_PATH_ATOM}*\\/\\.\\.\\/${URL_PATH_ATOM}*)`, "giu"),
+  new RegExp(`(?:${POSIX_ROOTED_PREFIX}(?:${POSIX_RULES.spacedDir})*${POSIX_RULES.finalSeg}|(?<![${WORD}_/.-])(?<!:\\/\\/)\\/${KNOWN_ROOTS}(?![${WORD}_/.-]))`, "giu"),
+  new RegExp(`${WIN_ROOTED_PREFIX}(?:${WIN_RULES.spacedDir})*${WIN_RULES.finalSeg}`, "giu"),
+  new RegExp(`(?<![${WORD}_/.-])(?<!:\\/\\/)\\/(?:${POSIX_RULES.spacedDir})+${POSIX_RULES.finalSeg}`, "giu"),
+  new RegExp(POSIX_RULES.relativeFilePath, "giu"),
+];
+const RAW_ERRNO_PATTERN = /\b(?:ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|ENOSPC|EROFS|EEXIST|ELOOP|EMFILE|ENFILE|EBUSY|EIO|SQLITE_[A-Z_]+)\b/i;
+
+function isUnsafeLocalUrl(match: string): boolean {
+  if (URL_EMBEDDED_LOCAL_PATH.test(match)) return true;
+  let current = match;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const decoded = decodeURIComponent(current);
+      if (decoded === current) break;
+      if (URL_EMBEDDED_LOCAL_PATH.test(decoded)) return true;
+      current = decoded;
+    } catch {
+      break;
+    }
+  }
+  return false;
+}
+
+export function hasLocalPathOrErrno(text: string): boolean {
+  let unsafeUrl = false;
+  const stripped = text.replace(SAFE_URL_OR_ROUTE, (match) => {
+    if (isUnsafeLocalUrl(match)) {
+      unsafeUrl = true;
+      return match;
+    }
+    return " ";
+  });
+  if (unsafeUrl) return true;
+  QUOTED_LOCAL_PATH.lastIndex = 0;
+  if (QUOTED_LOCAL_PATH.test(stripped) || RAW_ERRNO_PATTERN.test(stripped)) return true;
+  for (const pattern of UNQUOTED_LOCAL_PATHS) {
+    pattern.lastIndex = 0;
+    if (pattern.test(stripped)) return true;
+  }
+  return false;
+}
+
+export function redactLocalPaths(text: string): string {
+  const preserved: string[] = [];
+  const shielded = text.replace(SAFE_URL_OR_ROUTE, (match) => {
+    if (isUnsafeLocalUrl(match)) return "[redacted path]";
+    const index = preserved.push(match) - 1;
+    return `\uE000${index}\uE001`;
+  });
+  let redacted = shielded.replace(QUOTED_LOCAL_PATH, (_, q1?: string, q2?: string, q3?: string) => {
+    const q = q1 || q2 || q3 || '"';
+    return `${q}[redacted path]${q}`;
+  });
+  for (const pattern of UNQUOTED_LOCAL_PATHS) {
+    redacted = redacted.replace(pattern, "[redacted path]");
+  }
+  return redacted.replace(/\uE000(\d+)\uE001/g, (_, idx: string) => preserved[Number(idx)] ?? "");
+}
+
+export function sanitizePublicError(error: unknown, fallback: string, maxLen = 500): string {
+  if (!(error instanceof Error)) return fallback;
+  const io = error as NodeJS.ErrnoException & { code?: string };
+  if (io.syscall || io.errno !== undefined || io.path || /^SQLITE_/i.test(String(io.code ?? ""))) {
+    return fallback;
+  }
+  const message = error.message.replace(/\s+/g, " ").trim();
+  if (!message || hasLocalPathOrErrno(message)) return fallback;
+  return message.slice(0, maxLen);
+}
+
 const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_BASE64 = 4 * Math.ceil(MAX_BYTES / 3);
+const MAX_SKETCH_BYTES = 5 * 1024 * 1024;
+const MAX_SKETCH_BASE64 = 4 * Math.ceil(MAX_SKETCH_BYTES / 3);
 const MAX_VIDEO = 4 * 1024 ** 3;
 const FREE_FLOOR = 20 * 1024 ** 3;
 const videoTypes = { "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm" } as const;
@@ -61,6 +219,8 @@ const extensions = {
   "image/svg+xml": "svg",
 } as const;
 type ImageMime = keyof typeof extensions;
+type SketchMime = "image/png" | "image/jpeg" | "image/webp";
+const sketchMimes = new Set<string>(["image/png", "image/jpeg", "image/webp"]);
 type Location = { hostId?: string; cwd?: string };
 
 function isPreviewUrl(value: string) {
@@ -195,7 +355,7 @@ function checkSvg(bytes: Buffer) {
 }
 
 function identifyImage(bytes: Buffer, declared?: string): ImageMime {
-  if (!bytes.length || bytes.length > MAX_BYTES) throw new Error("Supply a nonempty image up to 10 MiB.");
+  if (!bytes.length || bytes.length > MAX_BYTES) throw new ArtifactInputError("Supply a nonempty image up to 10 MiB.");
   let mime: ImageMime;
   if (bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) mime = "image/png";
   else if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) mime = "image/jpeg";
@@ -206,15 +366,17 @@ function identifyImage(bytes: Buffer, declared?: string): ImageMime {
     mime = "image/svg+xml";
   }
   if (declared && declared.split(";", 1)[0].trim().toLowerCase() !== mime) {
-    throw new Error("The image content does not match its MIME type.");
+    throw new ArtifactInputError("The image content does not match its MIME type.");
   }
   return mime;
 }
 
-function decodeBase64(value: string) {
-  if (value.length > MAX_BASE64) throw new Error("Images are limited to 10 MiB.");
+function decodeBase64(value: string, maxBytes = MAX_BYTES) {
+  const maxEncoded = 4 * Math.ceil(maxBytes / 3);
+  if (value.length > maxEncoded) throw new ArtifactInputError(`Images are limited to ${Math.round(maxBytes / (1024 * 1024))} MiB.`);
   const bytes = Buffer.from(value, "base64");
-  if (bytes.toString("base64") !== value) throw new Error("Invalid base64 image.");
+  if (bytes.toString("base64") !== value) throw new ArtifactInputError("Invalid base64 image.");
+  if (bytes.length > maxBytes) throw new ArtifactInputError(`Images are limited to ${Math.round(maxBytes / (1024 * 1024))} MiB.`);
   return bytes;
 }
 
@@ -307,7 +469,7 @@ export function createArtifacts(bb: BbPluginApi, db: Database.Database, options:
     if (!(await lstat(assets)).isDirectory()) throw new Error("Invalid asset directory.");
   }
 
-  async function saveImage(bytes: Buffer, mime: ImageMime) {
+  async function storeImage(bytes: Buffer, mime: ImageMime) {
     const { id, sha } = address(bytes, mime);
     const dest = filename(sha, mime);
     await assetDirectory();
@@ -324,7 +486,66 @@ export function createArtifacts(bb: BbPluginApi, db: Database.Database, options:
       }
       insert.run(id, sha, mime, "file", null, dest, bytes.length, Date.now());
     }
-    return { artifactId: id, assetUrl: `${route}/asset?id=${id}` };
+    return { artifactId: id, assetUrl: `${route}/asset?id=${id}`, filePath: dest };
+  }
+
+  async function saveImage(bytes: Buffer, mime: ImageMime) {
+    const { artifactId, assetUrl } = await storeImage(bytes, mime);
+    return { artifactId, assetUrl };
+  }
+
+  async function saveSketchDataUri(dataUri: string): Promise<{
+    artifactId: string;
+    url: string;
+    filePath: string;
+    mimeType: SketchMime;
+  }> {
+    const header = /^data:(image\/(?:png|jpeg|webp))(?:;charset=utf-8)?;base64,/i.exec(dataUri);
+    if (!header) {
+      throw new ArtifactInputError("Use a base64 PNG, JPEG, or WebP sketch.");
+    }
+    const encoded = dataUri.slice(header[0].length);
+    if (encoded.length > MAX_SKETCH_BASE64) {
+      throw new ArtifactInputError("Sketches are limited to 5 MiB.");
+    }
+    const bytes = decodeBase64(encoded, MAX_SKETCH_BYTES);
+    if (!bytes.length) {
+      throw new ArtifactInputError("Supply a nonempty sketch image up to 5 MiB.");
+    }
+    if (bytes.length > MAX_SKETCH_BYTES) {
+      throw new ArtifactInputError("Sketches are limited to 5 MiB.");
+    }
+    const mime = identifyImage(bytes, header[1]);
+    if (!sketchMimes.has(mime)) {
+      throw new ArtifactInputError("Use a base64 PNG, JPEG, or WebP sketch.");
+    }
+    const saved = await storeImage(bytes, mime);
+    return {
+      artifactId: saved.artifactId,
+      url: saved.assetUrl,
+      filePath: saved.filePath,
+      mimeType: mime as SketchMime,
+    };
+  }
+
+  async function readSketchAsset(artifactId: string): Promise<{
+    artifactId: string;
+    url: string;
+    filePath: string;
+    mimeType: SketchMime;
+    bytes: Buffer;
+  } | null> {
+    const row = getAsset.get(artifactId);
+    if (!row || !sketchMimes.has(row.mime_type) || row.size_bytes > MAX_SKETCH_BYTES) return null;
+    const bytes = await loadAsset(row).catch(() => null);
+    if (!bytes || bytes.length > MAX_SKETCH_BYTES) return null;
+    return {
+      artifactId,
+      url: `${route}/asset?id=${artifactId}`,
+      filePath: filename(row.sha256, row.mime_type),
+      mimeType: row.mime_type as SketchMime,
+      bytes,
+    };
   }
 
   async function saveVideo(path: string, location: Location) {
@@ -532,5 +753,5 @@ export function createArtifacts(bb: BbPluginApi, db: Database.Database, options:
     return { deletedCount };
   }
 
-  return { ingest, registerRoutes, gcUnusedAssets };
+  return { ingest, saveSketchDataUri, readSketchAsset, registerRoutes, gcUnusedAssets };
 }
